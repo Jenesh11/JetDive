@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>app.jetdive.mac</string>
+    <key>CFBundleExecutable</key><string>JetDive</string>
+    <key>CFBundleName</key><string>JetDive</string>
+    <key>CFBundleIconFile</key><string>JetDive.icns</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.4.0</string>
+    <key>CFBundleVersion</key><string>4</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSMultipleInstancesProhibited</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSDownloadsFolderUsageDescription</key><string>JetDive saves the videos you request in Downloads/JetDive.</string>
+    <key>NSAppleEventsUsageDescription</key><string>JetDive uses Messages to send an iMessage only after you confirm its exact address and text.</string>
+    <key>NSDesktopFolderUsageDescription</key><string>JetDive reads a movie you specify for export.</string>
+    <key>NSDocumentsFolderUsageDescription</key><string>JetDive reads a movie you specify for export.</string>
+    <key>NSMicrophoneUsageDescription</key><string>JetDive listens when you dictate a task. By default, each pause runs a request and the microphone stays on until you stop listening. You can switch to manual submission in Settings.</string>
+    <key>NSSpeechRecognitionUsageDescription</key><string>JetDive uses on-device speech recognition to turn your spoken task into text.</string>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+</dict>
+</plist>
