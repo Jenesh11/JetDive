@@ -1,0 +1,36 @@
+name: macOS checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Validate packaging and video dependencies
+        run: |
+          for script in Scripts/*.sh; do bash -n "$script"; done
+          Scripts/setup-video.sh
+          python3 -m py_compile Assets/Video/save.py Tests/*.py
+      - name: Build and check the app signature
+        run: |
+          Scripts/build.sh
+          codesign --verify --deep --strict build/JetDive.app
+      - name: Test the provider protocols and approval boundaries
+        run: python3 Tests/providers.py build/JetDive.app/Contents/MacOS/jetdive-agent
