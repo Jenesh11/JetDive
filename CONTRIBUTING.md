@@ -1,6 +1,6 @@
 # Contributing to JetDive
 
-Use a branch based on `main`. For a substantial feature, describe the workflow in an issue first so other contributors can discuss the design. Keep each pull request focused on one change.
+Please follow our [community standards](CODE_OF_CONDUCT.md). Use a branch based on `main`. For a substantial feature, describe the workflow in an issue first so other contributors can discuss the design. Keep each pull request focused on one change.
 
 ## Verify a change
 

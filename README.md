@@ -10,6 +10,10 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/Jenesh11/JetDive/actions/workflows/checks.yml"><img src="https://github.com/Jenesh11/JetDive/actions/workflows/checks.yml/badge.svg?branch=main" alt="macOS checks"></a>
+</p>
+
+<p align="center">
   <a href="#build-and-launch">Get started</a> ·
   <a href="#permissions-and-data">Privacy</a> ·
   <a href="CONTRIBUTING.md">Contribute</a> ·
