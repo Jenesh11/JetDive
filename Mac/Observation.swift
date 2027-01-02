@@ -123,32 +123,24 @@ enum WindowText {
 
 enum PointerMotion {
   static let tag: Int64 = 0x4A_4554_4449_5645
-  static func send(_ event: CGEvent, to pid: pid_t? = nil) {
+  @MainActor static var present: ((CGPoint, String) -> Bool)?
+
+  static func send(_ event: CGEvent, to pid: pid_t) {
     event.setIntegerValueField(.eventSourceUserData, value: tag)
-    if let pid { event.postToPid(pid) } else { event.post(tap: .cghidEventTap) }
+    event.postToPid(pid)
   }
-  @MainActor static func move(to destination: CGPoint, in app: NSRunningApplication) async throws {
-    guard let origin = CGEvent(source: nil)?.location, Control.onScreen(destination) else {
-      throw Issue("The pointer target isn’t on screen.")
+
+  @MainActor static func move(
+    to destination: CGPoint, in app: NSRunningApplication, label: String = "Click"
+  ) async throws {
+    try Task.checkCancellation()
+    guard app.isActive, Control.onScreen(destination) else {
+      throw Issue("The pointer target is outside the active window.")
     }
-    let frames = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 1 : 14
-    for index in 1...frames {
-      try Task.checkCancellation()
-      let t = Double(index) / Double(frames)
-      let progress = t * t * (3 - 2 * t)
-      let point = CGPoint(
-        x: origin.x + (destination.x - origin.x) * progress,
-        y: origin.y + (destination.y - origin.y) * progress)
-      guard app.isActive, NSEvent.pressedMouseButtons == 0,
-        let event = CGEvent(
-          mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point,
-          mouseButton: .left)
-      else {
-        throw Issue("Pointer control interrupted.")
-      }
-      send(event)
-      try await Task.sleep(nanoseconds: 16_000_000)
+    if present?(destination, label) == true && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+      try await Task.sleep(for: .milliseconds(180))
     }
+    guard app.isActive else { throw Issue("The target app changed before the click.") }
   }
 }
 

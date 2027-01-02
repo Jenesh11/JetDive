@@ -1,6 +1,6 @@
 import AppKit
 
-// Owned by the main actor. A suspended task keeps outcomes, never live AX references.
+// Owned by the main actor. Keep outcomes, never live AX references.
 struct TaskState {
   var goal: String
   var share: Bool
@@ -12,33 +12,16 @@ struct TaskState {
   var inFlight: String?
   var proof: String?
   var lastObservation = ""
-  var direct: String?
   var asked = false
-  var nextStep = 0
-  var pinned: pid_t?
-  var resolveImport: ResolveImport?
-
-  mutating func interrupt() {
-    if let inFlight {
-      history.append("Interrupted after dispatch of \(inFlight). Check state. Never repeat it.")
-      dispatched.append(inFlight)
-      self.inFlight = nil
-      proof = nil
-    }
-  }
-
-  mutating func correct(_ text: String) {
-    goal = String((goal + "\nCorrection (takes precedence): " + text).suffix(8000))
-    plan = ""
-    failed.removeAll()
-    proof = nil
-    lastObservation = ""
-  }
+  var inApp = false
+  var direct = false
+  var privateRequest = false
+  var changesDiscordDestination = false
 
   static func actionGoal(_ text: String) -> Bool {
     Desktop.normalize(text).range(
       of:
-        #"(?i)^(?:open|navigate|go to|show|find|search|look up|click|press|point|highlight|type|enter|save|export|edit|download|send|post|message|text|launch|start|create|make|move|copy|rename|delete|share|scroll|play|trim|split|select|wait|upload|switch|close|turn|change|set|add|check|run)\b"#,
+        #"(?i)^(?:open|navigate|go to|take me to|like|unlike|heart|react|follow|unfollow|reply|comment|tap|view|show|find|search|look up|click|press|point|highlight|type|enter|save|export|edit|download|send|post|message|text|launch|start|create|make|move|copy|rename|delete|share|scroll|play|trim|split|select|wait|upload|switch|close|turn|change|set|add|check|run)\b"#,
       options: .regularExpression) != nil
   }
   static func permissionClaim(_ text: String) -> Bool {
@@ -48,30 +31,52 @@ struct TaskState {
       "can't access", "can't control", "cannot control", "enable accessibility", "screen recording",
     ].contains(where: lower.contains)
   }
+  static func observationClaim(_ text: String) -> Bool {
+    let lower = text.lowercased().replacingOccurrences(of: "’", with: "'")
+    return lower.range(of: #"\b(can't|cannot|couldn't|unable to|don't|didn't|do not) (?:currently |directly )?(?:see|find|locate|identify|view|observe|detect|read|interact|open|access)\b|\b(?:isn't|not) visible\b"#, options: .regularExpression) != nil
+  }
   var needsEvidence: Bool { !dispatched.isEmpty || !failed.isEmpty || Self.actionGoal(goal) }
 }
 
 enum ActionPolicy {
-  static func review(_ step: Step, goal: String, title: String = "") -> Bool {
+  static func allowsModelAction(_ step: Step, goal: String, title: String = "") -> Bool {
+    let explicit = TaskState.actionGoal(goal)
     switch step.action {
-    case "wait", "point", "scroll": return false
-    case "search", "youtube":
-      return !goal.localizedCaseInsensitiveContains(step.value)
-        || !["search", "find", "look up", "google"].contains(where: goal.lowercased().contains)
+    case "search", "youtube", "wait", "point", "inspect": return true
     case "open":
       guard let destination = Destination.resolve(step.value) else { return true }
-      if case .link(let url) = destination { return !url.isFileURL }
-      return !goal.localizedCaseInsensitiveContains(step.value)
-    case "key", "press":
-      // A label alone cannot tell us what a button or shortcut will do.
+      if case .link(let url) = destination, !url.isFileURL {
+        return goal.localizedCaseInsensitiveContains(step.value)
+          || (explicit && url.query == nil && url.fragment == nil)
+      }
+      return explicit
+    case "type":
+      return explicit && goal.localizedCaseInsensitiveContains(step.value)
+    case "press":
+      guard explicit, !title.isEmpty else { return false }
+      if ["like", "like post", "unlike", "follow", "unfollow"].contains(title.lowercased()) {
+        let verb = title.lowercased().components(separatedBy: " ")[0]
+        let command = Desktop.normalize(goal).lowercased()
+        return command.hasPrefix(verb + " ") || command == verb
+          || command == "click " + verb || (verb == "like" && command.hasPrefix("heart "))
+      }
       return true
-    default: return true
+    case "key":
+      if step.value == "cmd+t" { return BrowserNavigation.explicitlyNew(goal) }
+      return explicit && ["tab", "escape", "cmd+l", "cmd+f"].contains(step.value)
+    case "scroll": return explicit
+    default: return false
     }
   }
+
   static func handoff(_ step: Step, title: String, app: String?) -> Bool {
     guard ["press", "key", "type"].contains(step.action) else { return false }
     if ["com.apple.mobilesms", "com.apple.mail"].contains(app?.lowercased() ?? "") { return true }
+    if app?.lowercased().hasPrefix("com.hnc.discord") == true && step.action == "key" {
+      return true
+    }
     guard step.action == "press" else { return false }
+    if title.range(of: #"(?i)^(?:view|open|go to|like|unlike) (?:this |the )?post$"#, options: .regularExpression) != nil { return false }
     return title.range(
       of:
         #"(?i)\b(send|post|publish|purchase|buy|pay|transfer|share|allow|authorize|grant|erase|delete|install|password|sign in|confirm order)\b"#,
@@ -90,42 +95,12 @@ extension Session {
       self?.banner = ""
     }
   }
-  func review(_ text: String, protected: Bool) async throws {
-    try Task.checkCancellation()
-    protectedReview = protected
-    phase = "Review action"
-    pending = text
-    if !widget { showWindow?(.assistant) }
-    let approved = await withCheckedContinuation { approval = $0 }
-    guard approved else { throw CancellationError() }
-    try Task.checkCancellation()
-  }
-
-  func takeOver(synthetic: Bool = false) {
-    guard busy, !paused, pending.isEmpty, !synthetic else { return }
-    pause()
-  }
-
-  func pause() {
-    guard busy, !paused else { return }
-    state?.interrupt()
-    cancelRun()
-    paused = true
-    phase = "Paused"
-    log("Paused", "Ready for a correction or Resume.", "pause.circle")
-    toast("Paused · Resume or give a correction")
-  }
-  func resume() {
-    guard paused, let state else { return }
-    run(state.direct ?? state.goal, resuming: true)
-  }
-
-  func controls(_ app: NSRunningApplication?, screen: Bool) async throws -> [Control] {
+  func controls(_ app: NSRunningApplication?, screen: Bool, expanded: Bool = false, surface: Surface? = nil) async throws -> [Control] {
     guard let app, !Self.privateApp(app) else { throw Issue("Bring a supported app to the front.") }
     trusted = AXIsProcessTrusted()
     guard trusted else { throw Issue(Access.accessibility) }
     let pid = app.processIdentifier
-    var items = await Control.visible(pid)
+    var items = await Control.visible(pid, expanded: expanded, surface: surface)
     try Task.checkCancellation()
     if screen {
       do {
@@ -141,7 +116,7 @@ extension Session {
     }
     try Task.checkCancellation()
     guard target?.processIdentifier == pid else {
-      throw Issue("The target changed while observing. Resume in the intended window.")
+      throw Issue("The target changed while observing. Return to the intended window and retry.")
     }
     return items
   }

@@ -12,7 +12,7 @@ struct NavItem: View {
   @State var hover = false
   var body: some View {
     Button {
-      if page == .editing || page == .settings { s.trusted = AXIsProcessTrusted() }
+      if page == .settings { s.trusted = AXIsProcessTrusted() }
       s.page = page
       if page == .providers { s.scan() }
     } label: {
@@ -83,7 +83,6 @@ struct Assistant: View {
               ? (s.micReady ? "Listening" : "Starting microphone")
               : s.busy ? "In progress" : "Ready"
           ).font(.system(size: 13, weight: .medium))
-          if s.listening && s.continuous { Text("·  Continuous").font(.system(size: 13)) }
         }.foregroundStyle(Color.dim).padding(.top, 53)
         Text("How can I help?").font(.system(size: 42, weight: .medium, design: .serif)).tracking(
           -1.5
@@ -111,7 +110,7 @@ struct Assistant: View {
           Divider()
           quick("Search YouTube for northern lights", "play.rectangle", "Search for northern lights on YouTube")
           Divider()
-          quick("Open DaVinci Resolve", "film", "Open DaVinci Resolve")
+          quick("Leave an on-screen note", "note.text", "Show a note: JetDive is ready.")
         }
         Spacer(minLength: 10)
         HStack {
@@ -131,13 +130,6 @@ struct Assistant: View {
             }
           }
           Spacer()
-          Button {
-            s.page = .settings
-          } label: {
-            Label(
-              s.alwaysAllow ? "Always allow" : "Ask each time",
-              systemImage: s.alwaysAllow ? "checkmark.shield" : "hand.raised")
-          }.help("Change JetDive approval preferences")
         }.foregroundStyle(Color.dim).font(.system(size: 12)).buttonStyle(.plain).padding(
           .bottom, 23)
       }.padding(.horizontal, 40)
@@ -156,69 +148,6 @@ struct Assistant: View {
     }.buttonStyle(.plain).help(command)
   }
 }
-struct Editing: View {
-  @EnvironmentObject var s: Session
-  let sections: [(String, [ResolveEdit])] = [
-    (
-      "Edit",
-      [
-        .split, .marker, .transition, .markIn, .markOut, .clearMarks, .insert, .overwrite, .enable,
-        .link, .trimStart, .trimEnd,
-      ]
-    ),
-    (
-      "Navigate",
-      [
-        .play, .stop, .back, .forward, .previous, .next, .start, .end, .editPage, .colorPage,
-        .deliverPage, .undo,
-        .redo,
-      ]
-    ),
-  ]
-  var body: some View {
-    VStack(alignment: .leading, spacing: 17) {
-      Text(
-        "Select a clip or timeline in a Resolve project. Say a command below or click it here. JetDive uses the English menus and default Mac shortcuts."
-      ).foregroundStyle(Color.dim).fixedSize(horizontal: false, vertical: true).lineSpacing(3)
-      HStack {
-        Button("Open Resolve") { s.run("Open DaVinci Resolve") }.buttonStyle(
-          ActionStyle(primary: true))
-        Button(s.listening ? "Stop listening" : "Start listening") { s.mic() }.buttonStyle(
-          ActionStyle())
-      }
-      if !s.trusted {
-        Label("Enable Accessibility in Settings to send edits.", systemImage: "lock")
-          .foregroundStyle(Color.stone)
-      }
-      if s.busy {
-        Feedback()
-      } else if !s.result.isEmpty {
-        Text(s.result).font(.callout).textSelection(.enabled).fixedSize(
-          horizontal: false, vertical: true)
-      }
-      ForEach(sections.indices, id: \.self) { i in
-        Text(sections[i].0).font(.headline)
-        LazyVGrid(
-          columns: Array(repeating: GridItem(.flexible(), spacing: 9), count: 3), spacing: 9
-        ) {
-          ForEach(sections[i].1) { edit in
-            Button {
-              s.run("In Resolve " + edit.title)
-            } label: {
-              HStack {
-                Text(edit.title).lineLimit(2)
-                Spacer()
-                Image(systemName: "arrow.up.right").font(.caption).foregroundStyle(Color.dim)
-              }
-              .padding(.horizontal, 12).frame(height: 45).card(11).contentShape(Rectangle())
-            }.buttonStyle(.plain)
-          }
-        }
-      }
-    }
-  }
-}
-
 struct EventRow: View {
   let item: Entry
   var body: some View {
@@ -279,6 +208,8 @@ struct ProviderRow: View {
 }
 struct Preferences: View {
   @EnvironmentObject var s: Session
+  @AppStorage(WidgetPreferences.glassStyleKey) private var glass = WidgetGlassStyle.regular.rawValue
+  @AppStorage(Voice.bluetoothMicrophoneKey) private var bluetoothMicrophone = false
   func label(_ title: String, _ detail: String) -> some View {
     VStack(alignment: .leading, spacing: 5) {
       Text(title).font(.system(size: 14, weight: .semibold))
@@ -288,34 +219,84 @@ struct Preferences: View {
   }
   var body: some View {
     VStack(alignment: .leading, spacing: 15) {
-      Text("Voice & actions").font(.headline)
+      if !s.setupComplete {
+        VStack(alignment: .leading, spacing: 8) {
+          Text("Set up JetDive").font(.title3.weight(.semibold))
+          Text("Allow desktop control and voice in macOS. Check access here after installing a new local build.")
+            .foregroundStyle(Color.dim).fixedSize(horizontal: false, vertical: true)
+          Button("Done") { s.setupComplete = true }.buttonStyle(ActionStyle(primary: true, small: true))
+        }.padding(17).frame(maxWidth: .infinity, alignment: .leading).card()
+      }
+      Text("Access").font(.headline).onAppear { s.refreshAccess() }
       VStack(spacing: 13) {
         HStack {
           label(
-            "Continuous listening",
-            "Start once and pause between requests. Say “stop listening” or press Esc to finish.")
+            "Accessibility",
+            s.trusted
+              ? "JetDive can use desktop controls."
+              : "Off for this build. Allow JetDive to read controls, click and send messages.")
           Spacer()
-          Toggle("Continuous listening", isOn: $s.continuous).labelsHidden().toggleStyle(.switch)
-            .tint(.live).disabled(!s.autoRun)
+          Button(s.trusted ? "Manage" : "Allow access") {
+            if !s.trusted && !UserDefaults.standard.bool(forKey: "requestedAccessibility") {
+              UserDefaults.standard.set(true, forKey: "requestedAccessibility")
+              s.trusted = AXIsProcessTrustedWithOptions(
+                [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+            } else {
+              NSWorkspace.shared.open(
+                URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+            }
+          }.buttonStyle(ActionStyle(primary: !s.trusted, small: true))
         }
         Divider()
         HStack {
           label(
-            "Run after a pause",
-            "Run each sentence automatically. Turn off to review the transcript first.")
+            "Model control sharing",
+            "Allow the selected provider to receive app names, page domains, window titles and visible controls with their positions.")
           Spacer()
-          Toggle("Run automatically", isOn: $s.autoRun).labelsHidden().toggleStyle(.switch).tint(
-            .live)
+          Toggle("Model control sharing", isOn: $s.shareControls).labelsHidden().toggleStyle(.switch)
+            .tint(.live)
         }
         Divider()
         HStack {
-          label(
-            "Always allow",
-            "Skip prompts for routine navigation. Text entry, sensitive actions and sharing still require review or handoff."
-          )
+          label("Screen text",
+            s.screenAuthorized
+              ? "Include text recognized in the active window. Images stay on this Mac."
+              : "Screen Recording is off for this build. Allow it to recognize text missing from app controls.")
           Spacer()
-          Toggle("Always allow", isOn: $s.alwaysAllow).labelsHidden().toggleStyle(.switch).tint(
-            .live)
+          if s.shareControls && s.shareScreenText && !s.screenAuthorized {
+            Button("Allow recording") { s.requestScreenAccess() }
+              .buttonStyle(ActionStyle(primary: true, small: true))
+          }
+          Toggle("Screen text", isOn: Binding(get: { s.shareScreenText }, set: { enabled in
+            s.shareScreenText = enabled
+            if enabled { s.requestScreenAccess() }
+          })).labelsHidden().toggleStyle(.switch).tint(.live).disabled(!s.shareControls)
+        }
+        Divider()
+        HStack {
+          label("Voice", "Allow Microphone and Speech Recognition. Stop listening anytime from the widget or by voice.")
+          Spacer()
+          Button("Set up voice") {
+            Task { if let issue = await Voice.requestAccess() { s.notice = issue } }
+          }.buttonStyle(ActionStyle(small: true))
+        }
+        Divider()
+        HStack {
+          label("Bluetooth microphone", "Use the headset microphone when selected in macOS. Playback quality can drop while it is in use. Changes apply the next time you start listening.")
+          Spacer()
+          Toggle("Bluetooth microphone", isOn: $bluetoothMicrophone).labelsHidden().toggleStyle(.switch)
+            .tint(.live).disabled(s.listening)
+        }
+        Divider()
+        HStack {
+          label("Messages", "Allow Apple Messages automation for sends to an exact iMessage address.")
+          Spacer()
+          Button("Set up Messages") {
+            Task {
+              do { try await MessageRequest.requestAutomation() }
+              catch { s.notice = error.localizedDescription }
+            }
+          }.buttonStyle(ActionStyle(small: true))
         }
       }.padding(17).card()
       Text("Model").font(.headline)
@@ -335,36 +316,26 @@ struct Preferences: View {
       Text("Desktop").font(.headline).padding(.top, 6).onAppear { s.trusted = AXIsProcessTrusted() }
       VStack(spacing: 15) {
         HStack {
-          label(
-            "Accessibility",
-            s.trusted
-              ? "Allowed to inspect controls and send input."
-              : "Required for reading controls, typing, pressing and scrolling.")
-          Spacer()
-          Button(s.trusted ? "Manage" : "Allow access") {
-            NSWorkspace.shared.open(
-              URL(
-                string:
-                  "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
-          }.buttonStyle(ActionStyle(primary: !s.trusted, small: true))
-        }
-        Divider()
-        HStack {
-          label("Agent cursor", "Show a small jet at the action location.")
+          label("Agent cursor", "Show JetDive’s separate cursor as it moves between controls.")
           Spacer()
           Button("Preview") { s.fly?(nil, "JetDive") }.buttonStyle(ActionStyle(small: true))
           Toggle("Cursor", isOn: $s.showArrow).labelsHidden().toggleStyle(.switch).tint(.accentInk)
         }
         Divider()
         HStack {
-          label("Floating widget", "Drag the edge of the pill to move it between displays.")
+          label("Floating widget", "Drag the widget left or right below the menu bar.")
           Spacer()
+          if #available(macOS 26.0, *) {
+            Picker("Glass", selection: $glass) {
+              ForEach(WidgetGlassStyle.allCases) { style in Text(style.title).tag(style.rawValue) }
+            }.labelsHidden().frame(width: 125)
+          }
           Button("Recenter") { s.resetPosition?() }.buttonStyle(ActionStyle(small: true))
         }
       }.padding(18).card()
       label(
         "Privacy",
-        "Local shortcuts run on your Mac. Other requests go to the selected CLI. Share controls adds visible labels, which may include private text. Activity is kept in memory until you quit or clear it."
+        "Local shortcuts run on your Mac. Other requests go to the selected CLI. Shared labels and screen text can include private content. Activity is kept in memory until you quit or clear it."
       )
       if !s.hotkey {
         Text("⌥⇧Space is in use by another app. Use the microphone button.").foregroundStyle(
@@ -403,8 +374,6 @@ struct Companion: View {
           ScrollView {
             LazyVStack(alignment: .leading, spacing: 9) {
               switch s.page {
-              case .videos: VideoDownloads()
-              case .editing: Editing()
               case .providers: ForEach(Provider.all) { p in ProviderRow(p: p) }
               case .activity:
                 if s.events.isEmpty {

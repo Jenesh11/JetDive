@@ -133,14 +133,15 @@ print(reply)
 
             for name, value in [("shell", "pwd"), ("type", "one\ntwo"), ("send", "hello"),
                                 ("download", "https://example.org"), ("press", "e-1"),
-                                ("point", "e+1"), ("key", "cmd+q"), ("scroll", "sideways")]:
+                                ("point", "e+1"), ("key", "cmd+q"), ("scroll", "sideways"),
+                                ("note", "outside\nDone"), ("note", "center\n")]:
                 assert "error" in response(json.dumps(dict(action=name, value=value)))
             assert "error" in response('{"action":"done","value":"ok","extra":1}')
             assert "error" in response('{"action":"done","value":"ok"}{"action":"done","value":"ok"}')
             assert "quota" in response("quota reached")["error"]
             assert response("verify your account")["code"] == "verify"
             for name, value in [("point", "v9"), ("press", "e1"), ("download", "current"),
-                                ("done", "山" * 3900)]:
+                                ("done", "山" * 3900), ("note", "nearWidget\nWork complete.")]:
                 step = dict(action=name, value=value)
                 assert response("```json\n" + json.dumps(step, ensure_ascii=False) + "\n```") == step
             send("stall")

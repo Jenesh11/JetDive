@@ -42,9 +42,6 @@ import SwiftUI
     if CommandLine.arguments.contains("--speech") {
       let session = Session()
       session.selected = "pi"
-      session.alwaysAllow = true
-      session.autoRun = true
-      session.continuous = true
       session.listening = true
       session.micReady = true
       var actions = [Step]()
@@ -61,7 +58,9 @@ import SwiftUI
         print(error)
         exit(1)
       }
-      for (i, name) in ["portal", "youtube", "search", "video"].enumerated() {
+      let chat = CommandLine.arguments.contains("--chat")
+      let names = chat ? ["instagram", "inbox", "greeting", "discord", "reply"] : ["portal", "youtube", "search", "video"]
+      for (i, name) in names.enumerated() {
         let file = try AVAudioFile(forReading: dir.appendingPathComponent(name + ".aiff"))
         let format = file.processingFormat
         func send(_ b: AVAudioPCMBuffer) async throws {
@@ -88,10 +87,15 @@ import SwiftUI
         fflush(stdout)
       }
       session.stop()
-      if actions != [
+      let normalizedActions = actions.map { Step($0.action, $0.value.lowercased()) }
+      let expected = chat ? [
+        Step("open", "https://www.instagram.com/"), Step("open", InApp.instagramInbox),
+        Step("chatSend", "hello"), Step("open", "discord"), Step("discordSend", "hello"),
+      ] : [
         Step("open", "https://uims.cuchd.in/"), Step("open", "https://www.youtube.com"),
-        Step("youtube", "GTSX"), Step("video", "current"),
-      ] {
+        Step("youtube", "northern lights"), Step("video", "current"),
+      ]
+      if normalizedActions != expected {
         print("unexpected:", actions)
         exit(2)
       }
@@ -130,9 +134,6 @@ import SwiftUI
     }
     try await checkVideo(dir)
     let s = Session()
-    s.continuous = true
-    s.autoRun = true
-    s.alwaysAllow = true
     s.widget = true
     s.selected = "codex"
     for p in Provider.all { s.checks[p.id] = Installation(path: nil, signed: nil, login: p.cli) }
@@ -150,12 +151,17 @@ import SwiftUI
     panel.setFrame(
       NSRect(origin: NSPoint(x: -20000, y: -20000), size: live.intrinsicContentSize), display: true)
     panel.orderBack(nil)
-    for name in ["Floating", "Typing", "Review"] {
+    for name in ["Floating", "Typing", "Working", "Listening"] {
       s.draft = name == "Typing" ? "Open Calculator" : ""
-      if name == "Review" {
+      if name == "Working" {
         s.busy = true
-        s.pending = "Safari · Press “New Tab · Button”"
-        s.phase = "Review action"
+        s.phase = "Finding Discord channel"
+      }
+      if name == "Listening" {
+        s.busy = false
+        s.listening = true
+        s.micReady = true
+        s.level = 0.65
       }
       let view = FloatingView().environmentObject(s).fixedSize()
       let host = NSHostingView(rootView: view)
@@ -170,12 +176,11 @@ import SwiftUI
         throw Issue("Stale widget size")
       }
       panel.setContentSize(live.intrinsicContentSize)
-      precondition(host.intrinsicContentSize.width <= 500 && host.intrinsicContentSize.height <= 40)
+      precondition(host.intrinsicContentSize == NSSize(width: 204, height: 30))
       try save(view, name)
     }
     s.stop()
     s.result = ""
-    s.autoRun = true
     s.listening = true
     s.micReady = true
     s.level = 0.75
@@ -191,6 +196,9 @@ import SwiftUI
       "Google needs to verify this Antigravity account. Open agy, send “hello” and follow Google’s prompt. Then retry."
     try save(FloatingView().environmentObject(s).fixedSize(), "Recovery")
     try save(Pointer(text: "Search"), "Pointer")
+    let reply = WidgetReply(text: "Which channel should I open?") {}
+    precondition(NSHostingView(rootView: reply).fittingSize.width < WidgetLayout.width)
+    try save(reply, "Reply")
     s.toast("Verified MP4 saved at /Users/example/Downloads/JetDive/blue sky.mp4")
     try save(FloatingView().environmentObject(s).fixedSize(), "Outcome")
     let testProvider = Provider.all.last!
@@ -207,36 +215,10 @@ import SwiftUI
     s.stop()
     s.selected = "pi"
     s.checks["pi"] = info
-    s.alwaysAllow = false
-    s.listening = true
-    s.micReady = true
-    s.transcript("Could you help me", final: false)
-    s.speechTick()
-    precondition(!s.busy)
-    try await Task.sleep(nanoseconds: 950_000_000)
-    s.speechTick()
-    precondition(s.busy && s.listening)
-    for _ in 0..<150 {
-      if !s.pending.isEmpty { break }
-      try await Task.sleep(nanoseconds: 20_000_000)
-    }
-    precondition(s.pending == "Open Downloads")
-    s.transcript("Always allow", final: true)
-    precondition(!s.alwaysAllow && s.pending == "Open Downloads")
-    s.transcript("Allow once", final: true)
-    precondition(!s.alwaysAllow && s.pending == "Open Downloads")
-    s.share = true
-    s.readScreen = true
-    s.selected = "codex"
-    precondition(!s.busy && s.state == nil && !s.share && !s.readScreen)
-    s.selected = "pi"
-    s.stop()
-    precondition(!s.busy && s.pending.isEmpty)
-    s.alwaysAllow = true
     var actions = [Step]()
     s.simulate = { actions.append($0) }
     try await checkTasks(s)
-    precondition(actions.isEmpty)
+    actions.removeAll()
     s.run("Test recovery · search for JetDive fixture")
     for _ in 0..<300 {
       if !s.busy { break }
@@ -246,12 +228,13 @@ import SwiftUI
     precondition(
       actions == [Step("search", "JetDive fixture")] && s.result.contains("couldn’t verify"))
     actions = []
-    s.run("Test automatic permission")
-    for _ in 0..<120 {
-      if !actions.isEmpty || !s.pending.isEmpty { break }
+    s.run("Find the long planner fixture")
+    for _ in 0..<1100 where s.busy {
       try await Task.sleep(nanoseconds: 20_000_000)
     }
-    precondition(s.pending.isEmpty && actions == [Step("open", "Downloads")])
+    guard !s.busy && actions.count == 26 && actions.last?.value == "fixture step 26" else {
+      throw Issue("Long plan dispatched \(actions.count) actions. \(s.result)")
+    }
     s.stop()
     actions = []
     s.listening = true
@@ -263,7 +246,7 @@ import SwiftUI
       s.transcript(cmd, final: true)
       try await Task.sleep(nanoseconds: 120_000_000)
       print(cmd, actions.last as Any)
-      precondition(s.listening && !s.busy && s.pending.isEmpty && s.draft.isEmpty)
+      precondition(s.listening && !s.busy && s.draft.isEmpty)
     }
     precondition(
       actions == [
@@ -280,7 +263,7 @@ import SwiftUI
     s.transcript("stop listening", final: true)
     precondition(!s.listening)
     print(
-      "Swift checks passed, including automatic and manual approvals, continuous commands and all Resolve mappings"
+      "Swift checks passed, including unpaused planning, queued voice commands and all Resolve mappings"
     )
   }
 }

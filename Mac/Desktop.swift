@@ -15,13 +15,13 @@ struct Control {
     var owner: pid_t = 0
     guard
       visual
-        || ["Button", "Link", "CheckBox", "RadioButton", "PopUpButton", "MenuItem", "Tab"].contains(
+        || ["Button", "Link", "Image", "TextField", "TextArea", "CheckBox", "RadioButton", "PopUpButton", "MenuItem", "Tab"].contains(
           role),
       !title.isEmpty, visual || (Self.center(element) == p && Self.name(element) == title),
       AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(p.x), Float(p.y), &hit)
         == .success,
       let hit, AXUIElementGetPid(hit, &owner) == .success, owner == app.processIdentifier,
-      !Self.secure(hit), visual ? Self.sameWindow(hit, element) : CFEqual(hit, element),
+      !Self.secure(hit), visual ? Self.sameWindow(hit, element) : Self.isInside(hit, element),
       app.isActive,
       let down = CGEvent(
         mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: p, mouseButton: .left
@@ -32,6 +32,15 @@ struct Control {
     try Task.checkCancellation()
     PointerMotion.send(down, to: app.processIdentifier)
     PointerMotion.send(up, to: app.processIdentifier)
+  }
+  static func isInside(_ hit: AXUIElement, _ element: AXUIElement) -> Bool {
+    var child: AXUIElement? = hit
+    for _ in 0..<8 {
+      guard let current = child else { break }
+      if CFEqual(current, element) { return true }
+      child = Surface.parent(current)
+    }
+    return false
   }
   static func sameWindow(_ hit: AXUIElement, _ window: AXUIElement) -> Bool {
     guard let raw = read(hit, "AXWindow") else { return false }
@@ -49,8 +58,11 @@ struct Control {
     return CGPoint(x: frame.midX, y: frame.midY)
   }
   static func bounds(_ e: AXUIElement) -> CGRect? {
-    guard let p = read(e, "AXPosition"), let s = read(e, "AXSize"),
-      CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID()
+    guard let p = read(e, "AXPosition"), let s = read(e, "AXSize") else { return nil }
+    return bounds(p, s)
+  }
+  static func bounds(_ p: CFTypeRef, _ s: CFTypeRef) -> CGRect? {
+    guard CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID()
     else { return nil }
     var pt = CGPoint.zero
     var size = CGSize.zero
@@ -60,7 +72,7 @@ struct Control {
     return CGRect(origin: pt, size: size)
   }
   static func name(_ e: AXUIElement) -> String {
-    for key in ["AXTitle", "AXDescription", "AXPlaceholderValue"] {
+    for key in ["AXTitle", "AXDescription", "AXPlaceholderValue", "AXHelp"] {
       if let value = read(e, key) as? String, !value.isEmpty { return String(value.prefix(96)) }
     }
     if read(e, "AXRole") as? String == "AXStaticText", let value = read(e, "AXValue") as? String {
@@ -71,41 +83,11 @@ struct Control {
   static func secure(_ e: AXUIElement) -> Bool {
     (read(e, "AXSubrole") as? String) == "AXSecureTextField"
   }
-  static func visible(_ pid: pid_t) async -> [Control] {
+  static func visible(_ pid: pid_t, expanded: Bool = false, surface: Surface? = nil) async -> [Control] {
     await Task.detached(priority: .userInitiated) {
-      guard AXIsProcessTrusted(), pid > 0 else { return [] }
-      let app = AXUIElementCreateApplication(pid)
-      AXUIElementSetMessagingTimeout(app, 0.18)
-      guard let win = read(app, "AXFocusedWindow"), CFGetTypeID(win) == AXUIElementGetTypeID()
-      else { return [] }
-      var q = [win as! AXUIElement]
-      var list = [Control]()
-      var i = 0
-      let start = ProcessInfo.processInfo.systemUptime
-      while i < q.count && list.count < 90 && i < 480
-        && ProcessInfo.processInfo.systemUptime - start < 0.75
-      {
-        let e = q[i]
-        i += 1
-        if secure(e) || read(e, "AXHidden") as? Bool == true { continue }
-        let role = String(((read(e, "AXRole") as? String) ?? "AXItem").dropFirst(2))
-        let title = name(e)
-        if !title.isEmpty
-          || ["Button", "TextField", "TextArea", "ComboBox", "CheckBox"].contains(role),
-          let pt = center(e), CGDisplayBounds(CGMainDisplayID()).contains(pt) || onScreen(pt)
-        {
-          list.append(
-            Control(element: e, id: "e\(list.count)", role: role, title: title, position: pt))
-        }
-        var children: CFArray?
-        if AXUIElementCopyAttributeValues(e, "AXChildren" as CFString, 0, 100, &children)
-          == .success,
-          let rows = children as? [AXUIElement]
-        {
-          q.append(contentsOf: rows)
-        }
-      }
-      return list
+      guard pid > 0, AXIsProcessTrusted() else { return [] }
+      guard let surface = surface ?? Surface.capture(pid) else { return [] }
+      return scan(surface, expanded: expanded)
     }.value
   }
   static func onScreen(_ p: CGPoint) -> Bool {
@@ -133,6 +115,11 @@ enum Destination {
       return .link(url)
     }
     guard !name.contains("/"), !name.contains(":"), !name.isEmpty, name != ".." else { return nil }
+    if name.caseInsensitiveCompare("Discord") == .orderedSame,
+      let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.hnc.Discord")
+    {
+      return .app(url)
+    }
     let home = FileManager.default.homeDirectoryForCurrentUser
     if let dir = ["Downloads", "Desktop", "Documents", "Pictures", "Music", "Movies"].first(where: {
       $0.caseInsensitiveCompare(name) == .orderedSame
@@ -170,19 +157,22 @@ enum Destination {
   }
 }
 enum Desktop {
-  static func normalize(_ text: String) -> String {
+  static func commandText(_ text: String) -> String {
     var phrase = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    for filler in [
-      "now", "and then", "then", "hey jetdive", "hey jet dive", "jetdive", "jet dive", "okay", "ok",
-      "please", "can you",
-      "could you", "would you", "i want you to", "please", "now", "just",
-    ] {
-      if phrase.lowercased().hasPrefix(filler + " ") || phrase.lowercased().hasPrefix(filler + ",")
-      {
-        phrase = String(phrase.dropFirst(filler.count)).trimmingCharacters(
-          in: CharacterSet(charactersIn: " ,"))
-      }
+    let fillers = [
+      "now", "and then", "then", "hey jetdive", "hey jet dive", "jetdive", "jet dive",
+      "okay", "ok", "please", "can you", "could you", "would you", "i want you to", "just", "actually", "instead",
+    ]
+    while let filler = fillers.first(where: {
+      phrase.lowercased().hasPrefix($0 + " ") || phrase.lowercased().hasPrefix($0 + ",")
+    }) {
+      phrase = String(phrase.dropFirst(filler.count)).trimmingCharacters(
+        in: CharacterSet(charactersIn: " ,"))
     }
+    return phrase
+  }
+  static func normalize(_ text: String) -> String {
+    var phrase = commandText(text)
     // The recognizer can insert a pronoun after a short lead-in ("now I open").
     if ["i open ", "i search ", "i launch "].contains(where: phrase.lowercased().hasPrefix) {
       phrase = String(phrase.dropFirst(2))
@@ -204,7 +194,7 @@ enum Desktop {
     return text
   }
   enum Site: String {
-    case youtube, google, github, cuims, other
+    case youtube, google, github, cuims, discord, instagram, other
     static func opened(_ destination: String) -> Site {
       let host = URL(string: destination)?.host?.lowercased() ?? destination.lowercased()
       switch host {
@@ -212,6 +202,8 @@ enum Desktop {
       case "www.google.com", "google.com", "google": return .google
       case "github.com", "github": return .github
       case "uims.cuchd.in": return .cuims
+      case "instagram.com", "www.instagram.com", "instagram": return .instagram
+      case "discord", "discord.app": return .discord
       default: return .other
       }
     }
@@ -258,7 +250,9 @@ enum Desktop {
       "google": "https://www.google.com", "browser": "https://www.google.com",
       "my browser": "https://www.google.com",
       "the browser": "https://www.google.com", "github": "https://github.com",
-      "linkedin": "https://www.linkedin.com",
+      "linkedin": "https://www.linkedin.com", "instagram": "https://www.instagram.com/",
+      "insta gram": "https://www.instagram.com/", "imessage": "Messages",
+      "apple messages": "Messages", "messages app": "Messages", "imessages": "Messages",
       "gmail": "https://mail.google.com", "chatgpt": "https://chatgpt.com",
     ]
     let opening = ["open ", "launch ", "show me ", "go to ", "start ", "take me to "]
@@ -295,6 +289,7 @@ enum Desktop {
           return route("search for " + q + " in it", site: site)
         }
       }
+      if value.caseInsensitiveCompare("Discord") == .orderedSame { return Step("open", "Discord") }
       if Destination.resolve(value) != nil { return Step("open", value) }
     }
     let yt = [
@@ -336,7 +331,7 @@ enum Desktop {
         u.queryItems = [URLQueryItem(name: "q", value: query)]
         return Step("open", u.url!.absoluteString)
       }
-      if target == .cuims || target == .other { return nil }
+      if target == .instagram || target == .cuims || target == .other || target == .discord { return nil }
       return Step(target == .youtube ? "youtube" : "search", query)
     }
     if ["scroll down", "scroll up"].contains(lower) {
@@ -367,8 +362,22 @@ enum Desktop {
     {
       return nil
     }
+    if text.range(
+      of: #"^(?:send|send a message|send a text|message|reply|discord send|in discord send|post)\b"#,
+      options: .regularExpression) != nil
+    {
+      return 1.35
+    }
     if let local = route(text) { return local.action == "scroll" ? 0.4 : 0.58 }
     return 0.88
+  }
+
+  static func insertSelection(_ text: String, field: AXUIElement) -> AXError {
+    var settable = DarwinBoolean(false)
+    let attribute = "AXSelectedText" as CFString
+    let status = AXUIElementIsAttributeSettable(field, attribute, &settable)
+    if status == .success && !settable.boolValue { return .attributeUnsupported }
+    return AXUIElementSetAttributeValue(field, attribute, text as CFString)
   }
 
   static func post(_ step: Step, pid: pid_t) throws {
@@ -376,11 +385,13 @@ enum Desktop {
     let app = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(app, 0.25)
     if step.action == "scroll" {
-      guard
+      guard let window = Control.attribute(pid, "AXFocusedWindow"),
+        let point = Control.center(window), Control.onScreen(point),
         let event = CGEvent(
           scrollWheelEvent2Source: nil, units: .line, wheelCount: 1,
           wheel1: step.value == "up" ? 8 : -8, wheel2: 0, wheel3: 0)
-      else { throw Issue("Scroll unavailable.") }
+      else { throw Issue("No visible target window to scroll.") }
+      event.location = point
       PointerMotion.send(event, to: pid)
       return
     }
@@ -394,19 +405,22 @@ enum Desktop {
         ["AXTextField", "AXTextArea", "AXComboBox"].contains(
           Control.read(field, "AXRole") as? String ?? "")
       else { throw Issue("Focus an editable field first.") }
-      let result = AXUIElementSetAttributeValue(
-        field, "AXSelectedText" as CFString, step.value as CFString)
+      let result = insertSelection(step.value, field: field)
       if result == .attributeUnsupported || result == .actionUnsupported {
-        let chars = Array(step.value.utf16)
-        guard chars.count <= 20, let current = Control.focus(pid), CFEqual(current, field),
-          let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
-          let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
-        else { throw Issue("This field doesn’t support inserting that text.") }
-        down.flags = []
-        up.flags = []
-        down.keyboardSetUnicodeString(stringLength: chars.count, unicodeString: chars)
-        PointerMotion.send(down, to: pid)
-        PointerMotion.send(up, to: pid)
+        for chunk in Discord.safeUTF16Chunks(step.value) {
+          let chars = Array(chunk.utf16)
+          try Task.checkCancellation()
+          guard let current = Control.focus(pid), CFEqual(current, field), !Control.secure(current),
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+            let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+            let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
+          else { throw Issue("Focus changed during text insertion. Check the draft.") }
+          down.flags = []
+          up.flags = []
+          down.keyboardSetUnicodeString(stringLength: chars.count, unicodeString: chars)
+          PointerMotion.send(down, to: pid)
+          PointerMotion.send(up, to: pid)
+        }
       } else if result != .success {
         throw Issue("Text insertion wasn’t confirmed. Check the field before retrying.")
       }

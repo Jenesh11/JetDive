@@ -24,7 +24,6 @@ struct MessageRequest {
     return nil
   }
   var draft: String { "Draft for \(recipient)\n\(body)" }
-  var review: String { "Send one iMessage to \(recipient)?\n\(body)" }
 
   // Constant script. Both arguments are Apple event data, never source.
   static let source = """
@@ -40,8 +39,7 @@ struct MessageRequest {
       end tell
     end dispatchMessage
     """
-  @MainActor func submit() async throws -> String {
-    guard send, address != nil else { throw Issue("An exact iMessage address is required.") }
+  @MainActor static func requestAutomation() async throws {
     try Task.checkCancellation()
     let id = "com.apple.MobileSMS"
     guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else {
@@ -58,9 +56,13 @@ struct MessageRequest {
     try Task.checkCancellation()
     if status == errAEEventNotPermitted { throw Issue(Access.messages) }
     guard status == noErr else {
-      throw Issue(
-        "Couldn’t check Messages automation (macOS error \(status)). No message was submitted.")
+      throw Issue("Couldn’t check Messages automation (macOS error \(status)).")
     }
+  }
+
+  @MainActor func submit() async throws -> String {
+    guard send, address != nil else { throw Issue("An exact iMessage address is required.") }
+    try await Self.requestAutomation()
     guard send, let address, let script = NSAppleScript(source: Self.source) else {
       throw Issue(
         "Use an exact iMessage email or international number including + and country code.")

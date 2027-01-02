@@ -35,28 +35,12 @@ enum LocalFlow {
     return steps
   }
 
-  static func calculatorKey(_ control: Control, app: NSRunningApplication?) -> Bool {
-    guard app?.bundleIdentifier == "com.apple.calculator", control.role == "Button" else {
-      return false
-    }
-    return [
-      "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "Add", "Subtract", "Multiply", "Divide",
-      "Equals", "Point", "All Clear", "Clear",
-    ].contains(control.title)
-  }
 }
 
 extension Session {
   func runLocal(_ steps: [Step], initial: NSRunningApplication?) async throws {
     var app = initial
-    let start = state?.nextStep ?? 0
-    guard steps.indices.contains(start) else { throw Issue("Task changed. Start a new request.") }
-    if let pid = state?.pinned, pid != app?.processIdentifier, steps[start].action != "open" {
-      pause()
-      toast("Return to the original app before resuming.", attention: true)
-      return
-    }
-    for i in start..<steps.count {
+    for i in steps.indices {
       try Task.checkCancellation()
       let step = steps[i]
       let name = "\(i+1)/\(steps.count) · " + step.action.capitalized
@@ -64,11 +48,9 @@ extension Session {
         phase = name
         log(name, step.value, "list.number")
       }
-      if step.action != "open" { state?.pinned = app?.processIdentifier }
       let report = try await performLocal(step, app: app)
       try Task.checkCancellation()
       state?.inFlight = nil
-      state?.nextStep = i + 1
       state?.history.append(report)
       if i == steps.count - 1 {
         let verified =
@@ -83,7 +65,6 @@ extension Session {
             $0.bundleURL?.resolvingSymlinksInPath().path == url.resolvingSymlinksInPath().path
           })
         else { throw Issue("The launched app is no longer running.") }
-        state?.pinned = launched.processIdentifier
         app = launched
         for _ in 0..<25 {
           try await Task.sleep(nanoseconds: 100_000_000)
@@ -96,8 +77,7 @@ extension Session {
         }
       }
       guard let app, target?.processIdentifier == app.processIdentifier else {
-        pause()
-        return
+        throw Issue("The target app changed. Remaining steps were stopped.")
       }
     }
   }
@@ -158,16 +138,7 @@ extension Session {
         guard !ActionPolicy.handoff(step, title: match.title, app: app.bundleIdentifier) else {
           throw Issue("Review and complete “" + match.title + "” yourself in the target app.")
         }
-        if !alwaysAllow || !LocalFlow.calculatorKey(match, app: app) {
-          try await review(
-            try describe(step, app: app, control: match, consent: true), protected: true)
-        }
       }
-    }
-    if step.action == "resolve", ["overwrite", "trimStart", "trimEnd"].contains(step.value) {
-      try await review(
-        "Apply “" + (ResolveEdit(rawValue: step.value)?.title ?? step.value)
-          + "” to the current selection in DaVinci Resolve?", protected: true)
     }
     if step.action == "type" {
       guard let app, !Self.privateApp(app),
@@ -180,11 +151,6 @@ extension Session {
         throw Issue("Focus an ordinary text field first.")
       }
       expected = field
-      let selection = Control.selection(field)
-      try await review(try describe(step, app: app, control: nil, consent: true), protected: true)
-      guard Control.selection(field) == selection else {
-        throw Issue("Selection changed. Nothing was typed.")
-      }
     }
     let text = try await perform(step, app: app, controls: items, expectedFocus: expected)
     try Task.checkCancellation()

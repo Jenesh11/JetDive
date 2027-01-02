@@ -3,16 +3,12 @@ import SwiftUI
 
 enum Page: String, CaseIterable {
   case assistant = "Assistant"
-  case videos = "Video downloads"
-  case editing = "DaVinci Resolve"
   case activity = "Activity"
   case providers = "Providers"
   case settings = "Settings"
   var icon: String {
     switch self {
     case .assistant: return "paperplane.fill"
-    case .videos: return "arrow.down.circle"
-    case .editing: return "film"
     case .activity: return "clock.arrow.circlepath"
     case .providers: return "square.stack.3d.up"
     case .settings: return "slider.horizontal.3"
@@ -50,40 +46,44 @@ struct Entry: Identifiable, Encodable {
     } catch { result = error.localizedDescription }
   }
   @Published var phase = ""
-  @Published var pending = ""
   @Published var notice = ""
   @Published var listening = false
   @Published var busy = false
-  @Published var share = false
-  @Published var readScreen = false
-  @Published var paused = false
-  @Published var protectedReview = false
   @Published var banner = ""
   var bannerWarning = false
   var bannerJob: Task<Void, Never>?
   @Published var state: TaskState?
   var clearPointer: (() -> Void)?
-  var trackInput: ((Bool) -> Void)?
-  var approval: CheckedContinuation<Bool, Never>?
-  var lastAnswer = ""
-  var lastProvider = ""
   @Published var checks = [String: Installation]()
   @Published var checking = false
   @Published var events = [Entry]()
   @Published var trusted = false
+  @Published var screenAuthorized = false
+  func refreshAccess() {
+    trusted = AXIsProcessTrusted()
+    screenAuthorized = CGPreflightScreenCaptureAccess()
+  }
+  func requestScreenAccess() {
+    refreshAccess()
+    guard !screenAuthorized else { return }
+    if !UserDefaults.standard.bool(forKey: "requestedScreenCapture") {
+      UserDefaults.standard.set(true, forKey: "requestedScreenCapture")
+      screenAuthorized = CGRequestScreenCaptureAccess()
+    } else {
+      NSWorkspace.shared.open(
+        URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+    }
+  }
   @Published var hotkey = true
   @Published var selected = UserDefaults.standard.string(forKey: "provider") ?? "codex" {
     didSet {
       if oldValue != selected {
-        // Consent and prior conversation belong to the selected provider.
-        if busy { stopTask() }
+        if busy || savingVideo { cancelWork() }
+        conversation.removeAll()
+        question = nil
         clearStandby()
         primed?.close()
         primed = nil
-        share = false
-        readScreen = false
-        previousGoal = ""
-        lastAnswer = ""
       }
       UserDefaults.standard.set(selected, forKey: "provider")
     }
@@ -151,29 +151,52 @@ struct Entry: Identifiable, Encodable {
       checking = false
     }
   }
-  @Published var continuous =
-    UserDefaults.standard.object(forKey: "continuousVoice") as? Bool ?? false
-  {
-    didSet { UserDefaults.standard.set(continuous, forKey: "continuousVoice") }
-  }
-  @Published var alwaysAllow = UserDefaults.standard.object(forKey: "alwaysAllow") as? Bool ?? false
-  {
+  @Published var shareControls = UserDefaults.standard.bool(forKey: "shareControls") {
     didSet {
-      UserDefaults.standard.set(alwaysAllow, forKey: "alwaysAllow")
-      if alwaysAllow && !protectedReview && !pending.isEmpty { approve() }
+      UserDefaults.standard.set(shareControls, forKey: "shareControls")
+      if !shareControls {
+        state?.share = false
+        state?.screen = false
+        conversation.removeAll()
+        question = nil
+        if client != nil { cancelWork() }
+      }
     }
   }
+  @Published var shareScreenText = UserDefaults.standard.bool(forKey: "shareScreenText") {
+    didSet {
+      UserDefaults.standard.set(shareScreenText, forKey: "shareScreenText")
+      if !shareScreenText, state?.screen == true { cancelWork() }
+    }
+  }
+  @Published var setupComplete = UserDefaults.standard.bool(forKey: "setupComplete") {
+    didSet { UserDefaults.standard.set(setupComplete, forKey: "setupComplete") }
+  }
+  @Published private(set) var queuedCount = 0
+  private struct Request {
+    let text: String
+    var discordTitle: String?
+    var chatSurface: Surface?
+    var blockedSend = false
+  }
+  private var queued = [Request]()
+  private var conversation = [[String: String]]()
+  private var question: (goal: String, text: String)?
   private(set) var site = Desktop.Site.other
-  private var previousGoal = ""
+  private(set) var lastLaunch = Date.distantPast
+  private var lastTargetPID: pid_t?
+  private var lastWebURL: URL?
+  var showNote: ((String, String, Bool) -> Void)?
+  var showReply: ((String) -> Void)?
+  var dismissNotes: (() -> Void)?
   #if TESTING
     func meterFixture() { lastSound = Date() }
     var simulate: ((Step) -> Void)?
+    let simulateWeb = BrowserFixture()
   #endif
-  @Published var autoRun = UserDefaults.standard.object(forKey: "autoRun") as? Bool ?? false {
-    didSet { UserDefaults.standard.set(autoRun, forKey: "autoRun") }
-  }
   @Published var level: Double = 0
   @Published var micReady = false
+  @Published var voiceStatus = ""
   private var lastSound = Date.distantPast, lastWords = Date.distantPast
   private var speechWords = "", speechPrefix = ""
   private var speechTimer: Task<Void, Never>?
@@ -202,7 +225,6 @@ struct Entry: Identifiable, Encodable {
       endVoice()
       return
     }
-    if !widget { showWindow?(.assistant) }
     if !busy {
       result = ""
       verification = false
@@ -210,6 +232,7 @@ struct Entry: Identifiable, Encodable {
     speechPrefix = draft.isEmpty ? "" : draft + " "
     speechWords = ""
     micReady = false
+    voiceStatus = "Starting microphone…"
     listening = true
     watchEscape?(true)
     let id = UUID()
@@ -217,23 +240,26 @@ struct Entry: Identifiable, Encodable {
     Task { [self] in
       guard listening, sessionID == id else { return }
       await voice.start { [weak self] text, final in
-        self?.transcript(text, final: final)
+        guard let self, self.sessionID == id else { return }
+        self.transcript(text, final: final)
       } meter: { [weak self] value in
-        guard let self, self.listening else { return }
-        level = value
+        guard let self, self.sessionID == id, self.listening else { return }
+        level += (value - level) * (value > level ? 0.42 : 0.23)
         if value > 0.2 { lastSound = Date() }
       } fail: { [weak self] error in
-        guard let self else { return }
+        guard let self, self.sessionID == id else { return }
+        speechWords = ""
         endVoice()
         result = error
         toast(error, attention: true)
-        if busy || !widget {
-          notice = error
-          showWindow?(.assistant)
-        }
+        showNote?(error, "topTrailing", false)
+      } status: { [weak self] status in
+        guard let self, self.sessionID == id, voiceStatus != status else { return }
+        voiceStatus = status
+        micReady = status == "Listening…"
+        if !micReady { level = 0 }
       }
       guard listening, sessionID == id else { return }
-      micReady = true
       lastSound = Date()
       lastWords = Date()
       speechTimer = Task { [weak self] in
@@ -248,12 +274,11 @@ struct Entry: Identifiable, Encodable {
   func transcript(_ text: String, final: Bool) {
     guard listening else { return }
     if !text.isEmpty && speechWords != text {
-      if busy && pending.isEmpty { takeOver() }
       speechWords = text
       draft = speechPrefix + text
       lastWords = Date()
       // Connect while the user is speaking. Only the final transcript goes to the model.
-      if standby == nil, primed == nil, autoRun, !busy, selected == "antigravity",
+      if standby == nil, primed == nil, !busy, !savingVideo, selected == "antigravity",
         checks[selected]?.signed == true,
         text.split(separator: " ").count >= 3, Desktop.route(draft) == nil,
         let pipe = try? PipeClient()
@@ -268,71 +293,38 @@ struct Entry: Identifiable, Encodable {
   func speechTick() {
     guard listening, micReady else { return }
     let stable = Date().timeIntervalSince(lastWords)
-    if !continuous && stable > 20 {
-      endVoice()
-      if speechWords.isEmpty {
-        result = "No speech detected. Check your microphone input and try again."
-      }
-      return
-    }
-    guard autoRun, !speechWords.isEmpty, stable > 0.24, let delay = Desktop.speechDelay(draft)
+    guard !speechWords.isEmpty, stable > 0.24, let delay = Desktop.speechDelay(draft)
     else { return }
-    if Date().timeIntervalSince(lastSound) >= delay || stable > max(1.5, delay * 2) {
+    if Date().timeIntervalSince(lastSound) >= delay {
       submitSpeech()
     }
   }
   func submitSpeech() {
     guard listening else { return }
-    let final = Desktop.corrected(draft)
+    guard !speechWords.isEmpty else { return }
+    let transcript = speechPrefix + speechWords
+    let literal = Desktop.commandText(transcript).lowercased()
+    let preservesText = ["send", "text", "reply", "message", "type", "draft", "discord", "post", "dm"].contains {
+      literal.hasPrefix($0 + " ") || literal.hasPrefix($0 + ":")
+    } || ScreenNoteRequest.requested(by: transcript)
+    let final = preservesText ? transcript : Desktop.corrected(transcript)
     let command = Desktop.normalize(speechWords).lowercased()
-    if ["stop", "stop listening", "mute microphone", "turn off the mic", "end session"].contains(
-      command)
-    {
-      draft = ""
-      stop()
-      return
-    }
-    if busy && (["pause", "pause task"].contains(command)
-      || (autoRun && ["resume", "resume task", "continue"].contains(command))) {
-      if command.hasPrefix("pause") { pause() } else { resume() }
-      speechWords = ""
-      speechPrefix = ""
-      draft = ""
-      voice.nextPhrase()
-      return
-    }
-    if !autoRun {
-      endVoice()
-      return
-    }
-    if !continuous && (speechWords.isEmpty || Desktop.speechDelay(final) == nil) {
-      endVoice()
-      return
-    }
-    let keepListening = continuous
-    if keepListening {
-      speechWords = ""
-      speechPrefix = ""
-      lastWords = Date()
-      lastSound = Date()
-      voice.nextPhrase()
-    } else {
-      endVoice()
-    }
+    speechWords = ""
+    speechPrefix = ""
     draft = ""
-    if ["cancel", "never mind", "scratch that", "cancel task"].contains(command) {
-      if !busy { cancelVideo() }
-      stopTask()
+    lastWords = Date()
+    lastSound = Date()
+    if ["stop listening", "mute microphone", "turn off the mic", "end session"].contains(command) {
+      endVoice()
       return
     }
-    guard !command.isEmpty, Desktop.speechDelay(final) != nil else { return }
-    if !pending.isEmpty {
-      toast("Review the pending action on screen or cancel it.", attention: true)
-      return
-    }
-    run(final)
+    voice.nextPhrase()
+    if Desktop.speechDelay(final) != nil { run(final) }
   }
   func endVoice() {
+    if !speechWords.isEmpty { draft = "" }
+    speechWords = ""
+    speechPrefix = ""
     sessionID = UUID()
     speechTimer?.cancel()
     speechTimer = nil
@@ -342,59 +334,74 @@ struct Entry: Identifiable, Encodable {
     listening = false
     micReady = false
     level = 0
+    voiceStatus = ""
     watchEscape?(busy || savingVideo)
   }
 
   func stop() {
-    cancelVideo()
-    stopTask()
+    cancelWork()
     endVoice()
   }
-  func cancelRun() {
-    trackInput?(false)
+
+  private func cancelWork() {
+    queued.removeAll()
+    queuedCount = 0
+    question = nil
+    cancelVideo()
+    stopTask()
+  }
+
+  private func stopTask() {
     clearPointer?()
     bannerJob?.cancel()
     banner = ""
-    pending = ""
-    protectedReview = false
     generation = UUID()
     job?.cancel()
     job = nil
-    approval?.resume(returning: false)
-    approval = nil
     client?.close()
     client = nil
-  }
-  private func stopTask() {
-    cancelRun()
     state = nil
-    paused = false
     if busy {
       log("Stopped", phase, "stop.circle")
       result = "Stopped."
     }
     busy = false
-    pending = ""
     phase = ""
     watchEscape?(listening || savingVideo)
   }
-  func approve(confirmed: Bool = false) {
-    guard !protectedReview || confirmed else { return }
-    protectedReview = false
-    let response = approval
-    approval = nil
-    pending = ""
-    response?.resume(returning: true)
-  }
-  func finish(_ text: String, error: Bool = false, verified: Bool = true) {
-    trackInput?(false)
-    paused = false
+
+  func finish(
+    _ text: String, error: Bool = false, verified: Bool = true, showOutcome: Bool = true,
+    reply: Bool = false
+  ) {
+    let privateRequest = state?.privateRequest == true
+    let stateWasNavigation = state?.inApp == true || state?.changesDiscordDestination == true
+      || state?.direct == false && state.map { TaskState.actionGoal($0.goal) } == true
+    if let checkpoint = state, !privateRequest {
+      conversation.append([
+        "request": String(checkpoint.goal.prefix(700)), "outcome": String(text.prefix(1200)),
+      ])
+      if conversation.count > 12 { conversation.removeFirst() }
+    }
     state = nil
     toast(text, attention: error || !verified)
+    if reply {
+      showReply?(text)
+    } else if showOutcome {
+      showNote?(text, "topTrailing", false)
+    }
     if error { clearPointer?() }
+    if error || (reply && question != nil) || (!verified && stateWasNavigation) {
+      // A failed navigation must not redirect a queued send into the old conversation.
+      for i in queued.indices {
+        if Desktop.route(queued[i].text)?.action == "open" { break }
+        if ChatRequest.parse(queued[i].text) != nil || Discord.isMessageCommand(queued[i].text, active: true) {
+          queued[i].blockedSend = true
+        }
+      }
+    }
     result = text
     phase = ""
-    pending = ""
     busy = false
     watchEscape?(listening || savingVideo)
     if !error, let pipe = client, selected == "antigravity", clientID == selected {
@@ -405,90 +412,201 @@ struct Entry: Identifiable, Encodable {
     client = nil
     job = nil
     log(
-      error ? "Needs attention" : verified ? "Completed" : "Dispatched", text,
+      error ? "Needs attention" : verified ? "Completed" : "Dispatched",
+      privateRequest ? "Message request" : text,
       error ? "exclamationmark.circle" : verified ? "checkmark.circle" : "paperplane.circle",
       since: started)
-    if listening && !error && clientID != "" && events.dropFirst().first?.icon == "cursorarrow" {
-      let token = generation
-      Task { [weak self] in
-        try? await Task.sleep(nanoseconds: 2_400_000_000)
-        if let self, self.listening, self.generation == token, self.result == text {
-          self.result = ""
-        }
-      }
-    }
-    if !widget && !NSApp.isActive { showWindow?(.assistant) }
+    drainQueue()
   }
-  func run(_ supplied: String? = nil, resuming: Bool = false) {
+
+  func drainQueue() {
+    guard !queued.isEmpty else { return }
+    Task { [weak self] in
+      guard let self, !busy, !savingVideo, !queued.isEmpty else { return }
+      let next = queued.removeFirst()
+      queuedCount = queued.count
+      start(next)
+    }
+  }
+
+  func run(_ supplied: String? = nil) {
     let goal = (supplied ?? draft).trimmingCharacters(in: .whitespacesAndNewlines)
     guard !goal.isEmpty else { return }
-    let normalized = Desktop.normalize(goal).lowercased()
-    if busy && !resuming {
-      if ["pause", "pause task"].contains(normalized) {
-        draft = ""
-        pause()
-        return
-      }
-      if ["resume", "resume task", "continue"].contains(normalized) {
-        draft = ""
-        resume()
-        return
-      }
-      if ["stop", "cancel", "cancel task"].contains(normalized) {
-        draft = ""
-        stopTask()
-        return
-      }
+    if supplied == nil && listening && !speechWords.isEmpty {
+      speechWords = ""
+      speechPrefix = ""
+      voice.nextPhrase()
     }
-    let message = MessageRequest.parse(goal)
+    let command = Desktop.normalize(goal).lowercased()
+    if ["stop", "stop task", "stop the task", "cancel", "cancel task", "never mind", "scratch that"].contains(command) {
+      draft = ""
+      cancelWork()
+      return
+    }
+    if ["stop listening", "mute microphone", "turn off the mic", "end session"].contains(command) {
+      endVoice()
+      return
+    }
+    if ["dismiss the note", "close the note", "dismiss note"].contains(command) {
+      dismissNotes?()
+      return
+    }
+    draft = ""
+    if busy || savingVideo || !queued.isEmpty {
+      if Desktop.route(goal)?.action == "cancelVideo" { cancelVideo(); return }
+      var request = Request(text: goal)
+      if queued.isEmpty, state?.changesDiscordDestination != true, Discord.isDiscord(target),
+        case .send(let send)? = Discord.parse(goal, active: true), send.expectedTarget == nil,
+        let app = target
+      {
+        guard let window = Control.attribute(app.processIdentifier, "AXFocusedWindow"),
+          let title = Control.read(window, "AXTitle") as? String, !title.isEmpty
+        else {
+          showNote?("Couldn’t identify the current Discord conversation. Specify the channel.", "topTrailing", false)
+          return
+        }
+        request.discordTitle = Discord.stripUnreadPrefix(title)
+      }
+      if queued.isEmpty, state?.changesDiscordDestination != true, !Discord.isDiscord(target),
+        let app = target, ChatRequest.parse(goal) != nil, MessageRequest.parse(goal)?.address == nil,
+        state?.inApp != true, state?.direct == true, AXIsProcessTrusted(), !Self.privateApp(app) {
+        request.chatSurface = Surface.capture(app.processIdentifier)
+        request.blockedSend = request.chatSurface == nil
+      }
+      queued.append(request)
+      queuedCount = queued.count
+      toast("Queued · \(queuedCount) waiting")
+      drainQueue()
+      return
+    }
+    start(Request(text: goal))
+  }
+
+  func continueVideo(_ goal: String) {
+    start(Request(text: goal))
+  }
+
+  private func start(_ request: Request) {
+    let goal = request.text
+    if let note = ScreenNoteRequest.parse(goal) {
+      showNote?(note.text, note.placement, true)
+      result = note.text
+      log("Note displayed", "On-screen note", "note.text")
+      drainQueue()
+      return
+    }
+    let command = Desktop.commandText(goal)
+    let front = target
+    let justOpened = Date().timeIntervalSince(lastLaunch) < 4
+    var usePrevious = (front != nil && front?.processIdentifier == lastTargetPID) || (justOpened && front == nil)
+    #if TESTING
+      if simulate != nil { usePrevious = true }
+    #endif
+    let currentSite: Desktop.Site = usePrevious ? site : .other
+    let browser = Surface.isBrowser(front)
+    let contextual = browser || currentSite != .other || Discord.isDiscord(front)
+      || (front?.bundleIdentifier != "com.apple.finder" && !Self.privateApp(front)
+        && (!conversation.isEmpty || goal.lowercased().hasPrefix("now ")))
+    var section = InApp.intent(goal, contextual: contextual)
+    if browser && BrowserNavigation.isPageQuestion(goal) { section = Step("pageInfo", "") }
+    let videoSearch = BrowserNavigation.searchFollowUp(goal, site: currentSite, section: section)
+    if videoSearch != nil { section = nil }
+    var discordActive = Discord.isDiscord(front)
+    #if TESTING
+      if simulate != nil { discordActive = currentSite == .discord }
+    #endif
+    let parsedChat = ChatRequest.parse(command)
+    var discord = Discord.parse(command, active: discordActive)
+    if discord != nil { section = nil }
+    let apple = MessageRequest.parse(command)
+    if request.blockedSend, apple?.address == nil {
+      result = "The previous step didn’t finish. Check the open chat before sending."
+      showReply?(result)
+      drainQueue()
+      return
+    }
+    if discord == nil, discordActive, let parsedChat, parsedChat.recipient == nil,
+      parsedChat.service == nil || parsedChat.service == "discord",
+      let send = try? Discord.SendRequest(text: parsedChat.body) {
+      discord = .send(send)
+    }
+    if browser && !Discord.isDiscord(front), parsedChat?.service == "discord",
+      case .send(let send) = discord, send.expectedTarget == nil { discord = nil }
+    let chat = discord == nil && apple?.address == nil && apple?.send != false
+      && !discordActive && front?.bundleIdentifier?.lowercased() != "com.apple.mobilesms"
+      ? parsedChat : nil
+    let message = discord == nil && chat == nil ? apple : nil
+    if discord == nil, chat == nil, message?.address == nil,
+      Discord.isMessageCommand(command, active: discordActive) {
+      let guidance = "Say “Send hi” in an open Discord chat, or “Send to #channel saying” followed by your message."
+      result = guidance
+      showReply?(guidance)
+      drainQueue()
+      return
+    }
+    if discord == nil, chat == nil, message == nil,
+      command.range(of: #"(?i)^(?:send|reply|dm|message)\b"#, options: .regularExpression) != nil {
+      result = "What exact text should I send? In the open chat, say “Send a message saying” followed by the text."
+      showReply?(result)
+      drainQueue()
+      return
+    }
     let timeline = ResolveTimeline.parse(Desktop.normalize(goal))
     let chain = ResolveTimeline.chain(Desktop.normalize(goal))
     let movie = MovieExport.parse(goal)
-    let sequence = timeline == nil && message == nil && movie == nil ? LocalFlow.parse(goal) : nil
+    let sequence = section == nil && chat == nil && timeline == nil && message == nil && movie == nil && discord == nil
+      ? LocalFlow.parse(goal) : nil
     let route =
-      chain?.0
-      ?? (timeline == nil && sequence == nil && message == nil && movie == nil
-        ? Desktop.route(goal, site: site, resolveActive: ResolveEdit.isResolve(target)) : nil)
+      chain?.0 ?? videoSearch
+      ?? (section?.action == "open" ? section : nil)
+      ?? (section == nil && chat == nil && timeline == nil && sequence == nil && message == nil && movie == nil && discord == nil
+        ? Desktop.route(goal, site: currentSite, resolveActive: ResolveEdit.isResolve(target)) : nil)
     if let route, ["video", "popular", "cancelVideo"].contains(route.action) {
       #if TESTING
         if let simulate {
-          draft = ""
           simulate(route)
+          drainQueue()
           return
         }
       #endif
-      if busy { stopTask() }
-      draft = ""
-      share = false
-      readScreen = false
       verification = false
       if route.action == "cancelVideo" {
         cancelVideo()
+        drainQueue()
       } else {
         startVideo(route.value, popular: route.action == "popular", cuts: chain?.1)
       }
       return
     }
     let direct =
-      timeline != nil || sequence != nil || route != nil || message != nil || movie != nil
-    if busy && !resuming && (direct || state?.direct != nil) { stopTask() }
-    let update = busy
-    state?.interrupt()
-    var checkpoint = state ?? TaskState(goal: goal, share: share, screen: readScreen)
-    if direct { checkpoint.direct = goal }
-    if update && !resuming {
-      checkpoint.correct(goal)
-      checkpoint.share = checkpoint.share || share
-      checkpoint.screen = checkpoint.screen || readScreen
+      chat != nil || section != nil || timeline != nil || sequence != nil || route != nil || message != nil || movie != nil || discord != nil
+    let clarification = question
+    question = nil
+    let task: String
+    if !direct, !TaskState.actionGoal(goal), let clarification {
+      task = clarification.goal + "\nQuestion: " + clarification.text + "\nUser reply: " + goal
+    } else {
+      task = goal
     }
-    let task = checkpoint.goal
+    let privateRequest: Bool
+    let changesDiscordDestination: Bool
+    switch discord {
+    case .send(let request):
+      privateRequest = true
+      changesDiscordDestination = request.expectedTarget != nil
+    case .navigate:
+      privateRequest = false
+      changesDiscordDestination = true
+    case nil:
+      privateRequest = message != nil || chat != nil
+      changesDiscordDestination = route?.action == "open" && route?.value.lowercased() == "discord"
+    }
+    if shareControls && shareScreenText { refreshAccess() }
+    let checkpoint = TaskState(
+      goal: task, share: shareControls, screen: shareControls && shareScreenText && screenAuthorized,
+      inApp: section?.action == "section" || section?.action == "reaction", direct: direct, privateRequest: privateRequest, changesDiscordDestination: changesDiscordDestination)
     let local = sequence ?? route.map { [$0] }
-    let prior =
-      !update && selected == lastProvider && !previousGoal.isEmpty && !lastAnswer.isEmpty
-      ? String(previousGoal.prefix(500)) + "\n" + String(lastAnswer.prefix(800)) : ""
-    previousGoal = goal
-    lastProvider = selected
-    lastAnswer = ""
+    let prior = conversation
     var prepared: PipeClient?
     if !direct, selected == "antigravity" {
       if let cached = standby {
@@ -501,43 +619,37 @@ struct Entry: Identifiable, Encodable {
         primed = nil
       }
     }
-    if update { cancelRun() } else { stopTask() }
-    paused = false
+    generation = UUID()
     state = checkpoint
-    if !continuous || !autoRun {
-      endVoice()
-    } else if listening && !speechWords.isEmpty {
-      speechWords = ""
-      speechPrefix = ""
-      voice.nextPhrase()
-    }
     primed?.close()
     primed = nil
     client = prepared
-    draft = ""
     result = ""
     verification = false
     busy = true
     watchEscape?(true)
     phase = "Starting"
     started = Date()
-    log(update ? "Updated task" : "New task", task, "paperplane")
+    log("New task", privateRequest ? "Message request" : task, "paperplane")
     let token = generation
     let active = provider
     let initialTarget = target
     clientID = active.id
     let model = (models[active.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    share = false
-    readScreen = false
-    trackInput?(timeline == nil && movie == nil && message == nil)
     job = Task {
       do {
         try Task.checkCancellation()
-        if resuming, let interrupted = checkpoint.history.last,
-          interrupted.hasPrefix("Interrupted after dispatch"),
-          local != nil || movie != nil || message != nil
-        {
-          throw Issue("An action may already have run. Check the result before issuing it again.")
+        if let chat {
+          try await sendChat(chat, initial: initialTarget, queuedSurface: request.chatSurface)
+          return
+        }
+        if let section, section.action != "open" {
+          if try await tryInApp(section, goal: goal, initial: initialTarget, currentSite: currentSite) { return }
+          state?.direct = false
+        }
+        if let discord {
+          try await runDiscord(discord, initial: initialTarget, expectedTitle: request.discordTitle)
+          return
         }
         if let message {
           guard message.send else {
@@ -550,18 +662,21 @@ struct Entry: Identifiable, Encodable {
               error: true)
             return
           }
-          try await review(message.review, protected: true)
           phase = "Checking Messages"
+          #if TESTING
+            if let simulate {
+              simulate(Step("iMessage", message.body))
+              finish("Messages accepted the request.", verified: false)
+              return
+            }
+          #endif
           let receipt = try await message.submit()
           try Task.checkCancellation()
           finish(receipt, verified: false)
           return
         }
         if let timeline {
-          if let ready = checkpoint.resolveImport {
-            try await importCuts(
-              ready.file, render: timeline.render, resumeExport: timeline.resumeExport)
-          } else if timeline.resumeExport {
+          if timeline.resumeExport {
             try await importCuts(ResolveTimeline.latestTimeline(), render: true, resumeExport: true)
           } else {
             let source = savedVideos.first ?? ResolveTimeline.recentDownload()
@@ -607,14 +722,89 @@ struct Entry: Identifiable, Encodable {
           finish(
             "Google needs to verify this Antigravity account. Open agy, send “hello” and follow Google’s prompt. Then retry.",
             error: true)
-          if !widget { showWindow?(.assistant) }
           return
         }
         finish(error.localizedDescription, error: true)
-        if page != .assistant && page != .editing && !listening { notice = result }
       }
     }
   }
+  private func runDiscord(
+    _ command: Discord.Command, initial: NSRunningApplication?, expectedTitle: String?
+  ) async throws {
+    switch command {
+    case .navigate(let destination):
+      phase = "Finding \(destination.displayName)"
+      #if TESTING
+        if let simulate {
+          simulate(Step("discordNavigate", destination.displayName))
+          site = .discord
+          finish("Opened \(destination.displayName) in Discord.")
+          return
+        }
+      #endif
+      let outcome = try await Discord.navigate(to: destination, preferred: initial,
+        launchIfNeeded: true, animatePointer: showArrow)
+      try Task.checkCancellation()
+      site = .discord
+      finish(outcome.summary, verified: outcome.isVerified)
+    case .send(let request):
+      phase = "Checking Discord destination"
+      #if TESTING
+        if let simulate {
+          simulate(Step("discordSend", request.text))
+          finish("Submitted to Discord.", verified: false)
+          return
+        }
+      #endif
+      let checked: Discord.SendRequest
+      if let destination = request.expectedTarget {
+        guard let channel = destination.channel else {
+          throw Issue("Name the Discord channel as well as the server. No message was sent.")
+        }
+        let server: String
+        if let named = destination.server {
+          server = named
+        } else {
+          guard Discord.isDiscord(initial) else {
+            throw Issue("Name the Discord server and channel. No message was sent.")
+          }
+          let current = try await Discord.observe(preferred: initial)
+          guard let named = current.server ?? current.composerServer else {
+            throw Issue("Couldn’t identify the current Discord server. Name it with the channel.")
+          }
+          server = named
+        }
+        let pinned = try Discord.Target(server: server, channel: channel)
+        let navigation = try await Discord.navigate(
+          to: pinned, preferred: initial, launchIfNeeded: true, animatePointer: showArrow)
+        guard navigation.isVerified else {
+          throw Issue("Couldn’t verify \(pinned.displayName) in Discord. No message was sent.")
+        }
+        checked = try Discord.SendRequest(text: request.text, expectedTarget: pinned)
+      } else {
+        guard Discord.isDiscord(initial) else {
+          throw Issue("Open the intended Discord conversation or name the channel. No message was sent.")
+        }
+        checked = request
+      }
+      let prepared = try await Discord.prepareSend(checked, preferred: initial)
+      if let expectedTitle, expectedTitle != prepared.normalizedWindowTitle {
+        throw Issue("The Discord conversation changed while this command was queued. No message was sent.")
+      }
+      try Task.checkCancellation()
+      phase = "Sending in Discord"
+      let outcome = try await Discord.send(prepared, preferred: initial, animatePointer: showArrow)
+      try Task.checkCancellation()
+      site = .discord
+      finish(outcome.summary, verified: outcome.isDeliveryVerified)
+    }
+  }
+
+  func ask(_ text: String, about goal: String) {
+    question = (goal, text)
+    finish(text, reply: true)
+  }
+
   static func privateApp(_ app: NSRunningApplication?) -> Bool {
     guard let id = app?.bundleIdentifier?.lowercased() else { return true }
     return [
@@ -623,7 +813,7 @@ struct Entry: Identifiable, Encodable {
       "automator",
     ].contains(where: id.contains)
   }
-  func describe(_ step: Step, app: NSRunningApplication?, control: Control?, consent: Bool) throws
+  func describe(_ step: Step, app: NSRunningApplication?, control: Control?) throws
     -> String
   {
     switch step.action {
@@ -644,20 +834,20 @@ struct Entry: Identifiable, Encodable {
       if ["press", "point"].contains(step.action), control == nil {
         throw Issue("That control wasn’t in the latest observation.")
       }
-      if step.action == "wait", !consent {
-        throw Issue("Waiting for text requires Share controls.")
-      }
       let value = ["press", "point"].contains(step.action) ? control!.label : step.value
       return "\(name) · \(step.action.capitalized) “\(value)”"
     }
   }
-  private func remember(_ step: Step) {
+  private func remember(_ step: Step, url: URL? = nil) {
     switch step.action {
     case "open": site = .opened(step.value)
     case "search": site = .google
     case "youtube": site = .youtube
-    default: break
+    default: return
     }
+    lastWebURL = url
+    lastLaunch = Date()
+    lastTargetPID = target?.processIdentifier
   }
   func perform(
     _ step: Step, app: NSRunningApplication?, controls: [Control],
@@ -667,7 +857,7 @@ struct Entry: Identifiable, Encodable {
     phase = step.action.capitalized
     let start = Date()
     #if TESTING
-      if let simulate {
+      if let simulate, !["open", "search", "youtube"].contains(step.action) {
         simulate(step)
         remember(step)
         return "Simulated " + step.value
@@ -697,10 +887,38 @@ struct Entry: Identifiable, Encodable {
         let dest = step.action != "open"
           ? Desktop.search(step.value, video: step.action == "youtube")
           : Destination.resolve(step.value)
-      else { throw Issue("Destination unavailable.") }
+      else { throw Issue("Couldn’t open \(step.value). Check that it’s installed or use a valid link.") }
+      #if TESTING
+        if let simulate {
+          simulate(step)
+          let web: Bool
+          if case .link(let url) = dest { web = !url.isFileURL } else { web = false }
+          if !web {
+            remember(step)
+            if case .app = dest { return "Opened " + step.value + "." }
+            return "Simulated " + step.value
+          }
+        }
+      #endif
       if showArrow { fly?(nil, step.action == "open" ? "Open" : "Search") }
       state?.inFlight = summary ?? (step.action + " " + step.value)
+      if case .link(let url) = dest, !url.isFileURL {
+        let following = BrowserNavigation.sameSite(lastWebURL, url)
+          && (app?.processIdentifier == lastTargetPID || Date().timeIntervalSince(lastLaunch) < 5)
+        let report = try await openWeb(url, app: app, continuation: following || state?.inApp == true)
+        try Task.checkCancellation()
+        remember(step, url: url)
+        log(phase, report, "cursorarrow", since: start)
+        return report
+      }
       try await dest.launch()
+      if case .app(let url) = dest, step.value.caseInsensitiveCompare("Discord") == .orderedSame {
+        for _ in 0..<20 {
+          if target?.bundleURL?.resolvingSymlinksInPath() == url.resolvingSymlinksInPath() { break }
+          try await Task.sleep(for: .milliseconds(80))
+        }
+        guard Discord.isDiscord(target) else { throw Issue("Discord launched but isn’t frontmost yet.") }
+      }
       try Task.checkCancellation()
       remember(step)
       let status: String
@@ -726,30 +944,28 @@ struct Entry: Identifiable, Encodable {
         throw Issue("Bring \(app.localizedName ?? "the target") to the front and retry.")
       }
       if step.action == "wait" {
+        let initialWindow = Control.attribute(pid, "AXFocusedWindow")
         let initialField = Control.focus(pid)
         let selection = initialField.flatMap(Control.selection)
         var number: String?
         for _ in 0..<30 {
           try Task.checkCancellation()
           guard app.isActive else {
-            pause()
-            throw CancellationError()
+            throw Issue("The target window changed while waiting for \(step.value).")
           }
           let observed = try await self.controls(app, screen: state?.screen == true)
-          guard app.isActive else {
-            pause()
-            throw CancellationError()
-          }
+          guard app.isActive, let initialWindow,
+            let currentWindow = Control.attribute(pid, "AXFocusedWindow"),
+            CFEqual(initialWindow, currentWindow)
+          else { throw Issue("The target window changed while waiting for \(step.value).") }
           let display =
             app.bundleIdentifier == "com.apple.calculator" ? Control.displayNumber(observed) : nil
-          let localWait = state?.direct != nil
+          let localWait = state?.direct == true
           if let selection, let initialField, Control.selection(initialField) != selection {
-            pause()
-            throw CancellationError()
+            throw Issue("The target window changed while waiting for \(step.value).")
           }
           if let number, let display, number != display && display != step.value {
-            pause()
-            throw CancellationError()
+            throw Issue("The target window changed while waiting for \(step.value).")
           }
           number = display
           let numeric = app.bundleIdentifier == "com.apple.calculator" && Double(step.value) != nil
@@ -767,11 +983,18 @@ struct Entry: Identifiable, Encodable {
         guard let c = controls.first(where: { $0.id == step.value }) else {
           throw Issue("Control unavailable.")
         }
+        guard let window = Control.attribute(pid, "AXFocusedWindow"),
+          Control.read(c.element, "AXWindow").map({ CFEqual(window, $0) }) ?? true
+        else { throw Issue("The control is outside the focused window.") }
         let center = try await c.validate(in: app)
-        if showArrow || step.action == "point" { fly?(center, String(c.label.prefix(26))) }
-        if step.action == "point" { return "Highlighted “" + c.title + "”." }
-        try await PointerMotion.move(to: center, in: app)
+        if step.action == "point" {
+          fly?(center, c.title)
+          return "Highlighted “" + c.title + "”."
+        }
+        try await PointerMotion.move(to: center, in: app, label: c.title)
         _ = try await c.validate(in: app)
+        guard let current = Control.attribute(pid, "AXFocusedWindow"), CFEqual(window, current)
+        else { throw Issue("The focused window changed. Nothing was pressed.") }
         state?.inFlight = summary ?? ("Press " + c.label)
         let pressed: AXError =
           c.id.hasPrefix("v")

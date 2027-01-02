@@ -1,6 +1,5 @@
 import AppKit
 import Carbon
-import Combine
 import SwiftUI
 
 final class HUD: NSPanel {
@@ -12,65 +11,85 @@ final class HUD: NSPanel {
 }
 struct Pointer: View {
   let text: String
+  var labelOnLeft = false
+
   var body: some View {
-    VStack(alignment: .leading, spacing: 2) {
-      Jet().frame(width: 36, height: 36).rotationEffect(.degrees(-90))
-        .shadow(color: .black.opacity(0.55), radius: 3, y: 2)
-      Text(verbatim: text).font(.system(size: 12, weight: .bold, design: .rounded)).foregroundStyle(
-        Color.paper
-      )
-      .padding(.horizontal, 10).padding(.vertical, 5).background(Color.accentInk, in: Capsule())
-      .shadow(color: .black.opacity(0.3), radius: 3, y: 2).padding(.leading, 23)
-    }.padding(6).fixedSize()
+    let tip = Image(systemName: "cursorarrow")
+      .font(.system(size: 20, weight: .bold))
+      .foregroundStyle(Color.white)
+      .shadow(color: .black.opacity(0.75), radius: 2)
+      .frame(width: 20, height: 24, alignment: .topLeading)
+    let label = Text(verbatim: text)
+      .font(.system(size: 10, weight: .semibold))
+      .foregroundStyle(.white)
+      .lineLimit(1)
+      .padding(.horizontal, 7)
+      .padding(.vertical, 3)
+      .background(Color.accentInk, in: Capsule())
+
+    HStack(alignment: .top, spacing: 3) {
+      if labelOnLeft {
+        label.padding(.top, 5)
+        tip
+      } else {
+        tip
+        label.padding(.top, 5)
+      }
+    }.fixedSize().accessibilityHidden(true)
   }
 }
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
   let s = Session()
   var main: NSWindow!, bar: NSStatusItem!, panel: HUD!, pointer: NSPanel!
   private var micKey: EventHotKeyRef?, escKey: EventHotKeyRef?, handler: EventHandlerRef?
-  private var observer: AnyCancellable?, position: CGPoint?, moving = false
+  private var horizontalCenter: CGFloat?
+  private var replyPanel: ScreenNotePanel?
   private var pointerToken = UUID()
-  private var inputMonitor: Any?
-  private var localMonitor: Any?
-  func monitor(_ active: Bool) {
-    if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }
-    if let localMonitor { NSEvent.removeMonitor(localMonitor) }
-    inputMonitor = nil
-    localMonitor = nil
-    guard active else { return }
-    inputMonitor = NSEvent.addGlobalMonitorForEvents(matching: [
-      .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseDragged, .rightMouseDragged,
-      .mouseMoved, .scrollWheel, .keyDown,
-    ]) { [weak self] event in
-      let synthetic = event.cgEvent?.getIntegerValueField(.eventSourceUserData) == PointerMotion.tag
-      self?.s.takeOver(synthetic: synthetic)
-    }
-    localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .scrollWheel]) {
-      [weak self] event in
-      if event.type == .keyDown && event.keyCode == 53 {
-        self?.escape()
-        return nil
-      }
-      self?.s.takeOver()
-      return event
-    }
-  }
+  private var agentPosition: CGPoint?
+  private let anchorKey = WidgetPreferences.horizontalCenterKey
   func hidePointer() {
     pointerToken = UUID()
     pointer.orderOut(nil)
   }
-  private var anchorKey = "widgetTop"
   func applicationWillFinishLaunching(_ notification: Notification) {
     s.previous = NSWorkspace.shared.frontmostApplication
   }
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.regular)
+    s.refreshAccess()
+    if CommandLine.arguments.contains("--check-access") {
+      print("JetDive Accessibility=\(s.trusted) ScreenCapture=\(CGPreflightScreenCaptureAccess())")
+      fflush(stdout)
+    }
+    if CommandLine.arguments.contains("--check-browser") {
+      // One-shot diagnostic for the default browser. Do not log page text,
+      // recipients, titles, URLs, or screenshots.
+      Task {
+        for _ in 0..<60 {
+          if AXIsProcessTrusted() { break }
+          try? await Task.sleep(for: .seconds(1))
+        }
+        guard AXIsProcessTrusted(),
+          let url = NSWorkspace.shared.urlForApplication(toOpen: URL(string: "https://example.org/")!),
+          let browser = NSWorkspace.shared.runningApplications.first(where: { $0.bundleURL == url }),
+          Surface.isBrowser(browser)
+        else { print("Browser check unavailable. Accessibility=\(AXIsProcessTrusted())"); fflush(stdout); return }
+        let pid = browser.processIdentifier
+        let result = await Task.detached {
+          guard let page = Surface.capture(pid) else { return "Browser window unavailable." }
+          let count = Control.scan(page, expanded: true).count
+          return "Browser check: page=\(page.document != nil) address=\(page.address != nil) controls=\(count) toolbar=\(Surface.locationBar(page.window) != nil)"
+        }.value
+        print(result)
+        fflush(stdout)
+      }
+    }
     let center = NSWorkspace.shared.notificationCenter
     center.addObserver(
       self, selector: #selector(activated), name: NSWorkspace.didActivateApplicationNotification,
       object: nil)
     NotificationCenter.default.addObserver(
-      self, selector: #selector(recenter),
+      self, selector: #selector(screenChanged),
       name: NSApplication.didChangeScreenParametersNotification, object: nil)
     buildMenus()
     main = NSWindow(
@@ -94,23 +113,29 @@ struct Pointer: View {
       contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
       defer: false)
     panel.title = "JetDive widget"
-    panel.appearance = NSAppearance(named: .aqua)
+    panel.setAccessibilityIdentifier("jetdive.widget.panel")
     panel.level = .statusBar
     panel.hidesOnDeactivate = false
     panel.isFloatingPanel = true
     panel.isOpaque = false
-    panel.isMovableByWindowBackground = true
+    panel.isMovable = false
     panel.backgroundColor = .clear
-    panel.hasShadow = true
+    panel.hasShadow = false
     panel.collectionBehavior = [
       .canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle,
     ]
-    let floating = NSHostingView(rootView: FloatingView().environmentObject(s).fixedSize())
+    let floating = NSHostingView(rootView: FloatingView(
+      onHorizontalDrag: { [weak self] delta in self?.moveWidget(by: delta) },
+      onHorizontalDragEnded: { [weak self] in self?.saveWidgetPosition() }
+    ).environmentObject(s).fixedSize())
     floating.sizingOptions = [.intrinsicContentSize]
     panel.contentView = floating
-    panel.delegate = self
-    if let str = UserDefaults.standard.string(forKey: anchorKey) {
-      position = NSPointFromString(str)
+    if let saved = UserDefaults.standard.object(forKey: anchorKey) as? Double, saved.isFinite {
+      horizontalCenter = saved
+    } else if let old = UserDefaults.standard.string(forKey: "widgetTop") {
+      let point = NSPointFromString(old)
+      if NSScreen.screens.first?.frame.contains(point) == true { horizontalCenter = point.x }
+      UserDefaults.standard.removeObject(forKey: "widgetTop")
     }
     pointer = NSPanel(
       contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
@@ -120,22 +145,42 @@ struct Pointer: View {
     pointer.isOpaque = false
     pointer.backgroundColor = .clear
     pointer.ignoresMouseEvents = true
+    pointer.setAccessibilityElement(false)
     pointer.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
     s.showWindow = { [weak self] in self?.show($0) }
     s.refreshWidget = { [weak self] in DispatchQueue.main.async { self?.layout() } }
-    s.trackInput = { [weak self] in self?.monitor($0) }
+    ScreenNoteManager.shared.widgetFrameProvider = { [weak self] in
+      guard let panel = self?.panel, panel.isVisible else { return nil }
+      return panel.frame
+    }
+    s.showNote = { [weak self] text, placement, explicit in
+      ScreenNoteManager.shared.show(
+        body: String(text.prefix(4000)),
+        placementName: placement,
+        styleName: !explicit && self?.s.bannerWarning == true ? "warning" : nil,
+        id: explicit ? UUID().uuidString : "latestOutcome")
+    }
+    s.dismissNotes = { ScreenNoteManager.shared.dismissAll() }
+    s.showReply = { [weak self] text in self?.showReply(text) }
     s.clearPointer = { [weak self] in self?.hidePointer() }
     s.fly = { [weak self] in self?.animate($0, $1) }
+    PointerMotion.present = { [weak self] point, label in
+      guard let self, self.s.showArrow else { return false }
+      self.animate(point, label)
+      return true
+    }
     s.resetPosition = { [weak self] in
       self?.s.widget = true
       self?.recenter()
     }
     s.watchEscape = { [weak self] in self?.bindEscape($0) }
-    observer = s.objectWillChange.sink { [weak self] _ in
-      DispatchQueue.main.async { self?.layout() }
-    }
     bindHotkeys()
-    if !s.widget { show(.assistant) }
+    if CommandLine.arguments.contains("--settings") || !UserDefaults.standard.bool(forKey: "setupShown") {
+      UserDefaults.standard.set(true, forKey: "setupShown")
+      show(.settings)
+    } else if !s.widget {
+      show(.assistant)
+    }
     layout()
     s.scan()
   }
@@ -147,7 +192,7 @@ struct Pointer: View {
     }
   }
   func applicationDidBecomeActive(_ notification: Notification) {
-    if s.page == .settings || s.page == .editing { s.trusted = AXIsProcessTrusted() }
+    if s.page == .settings { s.refreshAccess() }
     if s.page == .providers { s.scan() }
   }
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
@@ -166,7 +211,6 @@ struct Pointer: View {
   }
   @objc func settings() { show(.settings) }
   @objc func toggle() { s.widget.toggle() }
-  @objc func pauseTask() { if s.paused { s.resume() } else { s.pause() } }
   @objc func dictate() { s.mic() }
   @objc func escape() {
     if s.busy || s.listening || s.savingVideo { s.stop() } else { panel.resignKey() }
@@ -176,70 +220,110 @@ struct Pointer: View {
     main.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
   }
-  func windowDidMove(_ notification: Notification) {
-    guard !moving, panel.isVisible, NSEvent.pressedMouseButtons != 0 else { return }
-    position = CGPoint(x: panel.frame.midX, y: panel.frame.maxY)
-    UserDefaults.standard.set(NSStringFromPoint(position!), forKey: anchorKey)
-  }
+  @objc func screenChanged() { layout() }
+
   @objc func recenter() {
-    position = nil
+    horizontalCenter = nil
     UserDefaults.standard.removeObject(forKey: anchorKey)
     layout()
   }
+
+  func moveWidget(by delta: CGFloat) {
+    guard delta.isFinite else { return }
+    horizontalCenter = panel.frame.midX + delta
+    layout()
+    horizontalCenter = panel.frame.midX
+  }
+
+  func saveWidgetPosition() {
+    if let horizontalCenter { UserDefaults.standard.set(horizontalCenter, forKey: anchorKey) }
+  }
+
   func layout() {
     guard panel != nil, s.widget, let view = panel.contentView else {
       panel?.orderOut(nil)
+      replyPanel?.orderOut(nil)
       return
     }
-    let screen =
-      NSScreen.screens.first(where: { $0.frame.contains(position ?? CGPoint(x: -99999, y: -99999)) }
-      ) ?? NSScreen.screens.first
-    guard let area = screen?.visibleFrame.insetBy(dx: 10, dy: 10) else { return }
-    let anchor = position ?? CGPoint(x: area.midX, y: area.maxY)
+    guard let screen = NSScreen.screens.first else { return }
     let raw = view.intrinsicContentSize
     let size = NSSize(width: ceil(raw.width), height: ceil(raw.height))
     guard size.width > 5 && size.height > 5 else { return }
-    let origin = CGPoint(
-      x: max(area.minX, min(anchor.x - size.width / 2, area.maxX - size.width)),
-      y: max(area.minY, min(area.maxY, anchor.y) - size.height))
-    moving = true
-    let rect = NSRect(origin: origin, size: size)
-    if panel.frame != rect {
-      panel.setFrame(rect, display: true)
-      panel.invalidateShadow()
-    }
-    moving = false
+    let rect = WidgetLayout.frame(for: size, on: screen, centerX: horizontalCenter)
+    if panel.frame != rect { panel.setFrame(rect, display: true) }
     if !panel.isVisible { panel.orderFrontRegardless() }
+    layoutReply()
+  }
+
+  private func showReply(_ text: String) {
+    if replyPanel == nil {
+      replyPanel = ScreenNotePanel(noteID: "reply", title: "JetDive reply") { [weak self] in
+        self?.dismissReply()
+      }
+    }
+    let host = ScreenNoteHostingView(rootView: WidgetReply(text: text) { [weak self] in
+      self?.dismissReply()
+    })
+    host.sizingOptions = [.intrinsicContentSize]
+    replyPanel?.contentView = host
+    layoutReply()
+  }
+
+  private func dismissReply() {
+    replyPanel?.orderOut(nil)
+    replyPanel?.close()
+    replyPanel = nil
+  }
+
+  private func layoutReply() {
+    guard let replyPanel, let host = replyPanel.contentView,
+      panel.isVisible, let screen = panel.screen
+    else { return }
+    let size = host.fittingSize
+    let frame = ScreenNoteManager.frame(
+      for: size, placement: .nearWidget, safeArea: screen.visibleFrame.insetBy(dx: 8, dy: 8),
+      widgetFrame: panel.frame, spacing: 5)
+    if replyPanel.frame != frame { replyPanel.setFrame(frame, display: true) }
+    if !replyPanel.isVisible { replyPanel.orderFrontRegardless() }
+
   }
   func animate(_ point: CGPoint?, _ title: String) {
-    let screen = NSScreen.screens.first?.frame ?? .zero
-    let p = point.map { CGPoint(x: $0.x, y: screen.maxY - $0.y) } ?? NSEvent.mouseLocation
-    let origin = CGPoint(x: p.x - 8, y: p.y + 8)
-    let host = NSHostingView(rootView: Pointer(text: title))
+    guard let mainDisplay = NSScreen.screens.first else { return }
+    let widgetAnchor = CGPoint(x: panel.frame.midX, y: panel.frame.minY - 18)
+    let fallback = panel.isVisible ? widgetAnchor : CGPoint(
+      x: mainDisplay.visibleFrame.midX, y: mainDisplay.visibleFrame.maxY - 45)
+    let destination = point.map { CGPoint(x: $0.x, y: mainDisplay.frame.maxY - $0.y) }
+      ?? CGPoint(x: fallback.x + 58, y: fallback.y - 29)
+    let screen = NSScreen.screens.first(where: { $0.frame.contains(destination) }) ?? mainDisplay
+    let label = title.isEmpty ? "Click" : String(title.prefix(25))
+    let measured = (label as NSString).size(withAttributes: [
+      .font: NSFont.systemFont(ofSize: 10, weight: .semibold),
+    ]).width
+    let left = destination.x + measured + 42 > screen.frame.maxX
+    let host = NSHostingView(rootView: Pointer(text: label, labelOnLeft: left))
     let size = host.fittingSize
+    let tipOffset = left ? size.width - 20 : 0
+    func frame(at p: CGPoint) -> NSRect {
+      NSRect(
+        x: p.x - tipOffset, y: p.y - size.height + 1, width: size.width, height: size.height)
+    }
+    let start = agentPosition ?? fallback
+    let end = frame(at: destination)
+    let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     pointer.contentView = host
-    let area = NSScreen.screens.first(where: { $0.frame.contains(p) })?.visibleFrame ?? screen
-    let finish = NSRect(
-      x: max(area.minX, min(area.maxX - size.width, origin.x)),
-      y: max(area.minY, min(area.maxY - size.height, origin.y - size.height)), width: size.width,
-      height: size.height)
-    let mouse = NSEvent.mouseLocation
-    let start =
-      point == nil
-      ? finish.offsetBy(dx: 62, dy: -45)
-      : NSRect(x: mouse.x - 8, y: mouse.y + 8 - size.height, width: size.width, height: size.height)
-    let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-    pointer.setFrame(reduce ? finish : start, display: true)
-    pointer.alphaValue = 1
+    pointer.setFrame(reduceMotion ? end : frame(at: start), display: true)
     pointer.orderFrontRegardless()
-    NSAnimationContext.runAnimationGroup { context in
-      context.duration = reduce ? 0 : 0.21
-      context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-      pointer.animator().setFrame(finish, display: true)
+    agentPosition = destination
+    if !reduceMotion {
+      NSAnimationContext.runAnimationGroup { context in
+        context.duration = 0.18
+        context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        pointer.animator().setFrame(end, display: true)
+      }
     }
     pointerToken = UUID()
     let token = pointerToken
-    DispatchQueue.main.asyncAfter(deadline: .now() + 1.35) { [weak self] in
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
       guard let self, token == self.pointerToken else { return }
       self.pointer.orderOut(nil)
     }
@@ -251,7 +335,7 @@ struct Pointer: View {
       for (title, selector, key) in [
         ("Open JetDive", #selector(showAssistant), "1"),
         ("Show or Hide Widget", #selector(toggle), "2"), ("Dictate", #selector(dictate), ""),
-        ("Pause or Resume", #selector(pauseTask), ""), ("Stop", #selector(escape), "."),
+        ("Stop", #selector(escape), "."),
         ("Providers…", #selector(providers), "3"),
         ("Settings…", #selector(settings), ","),
       ] {

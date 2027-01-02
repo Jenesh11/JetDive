@@ -13,10 +13,10 @@
     <key>LSMultipleInstancesProhibited</key><true/>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSDownloadsFolderUsageDescription</key><string>JetDive saves the videos you request in Downloads/JetDive.</string>
-    <key>NSAppleEventsUsageDescription</key><string>JetDive uses Messages to send an iMessage only after you confirm its exact address and text.</string>
+    <key>NSAppleEventsUsageDescription</key><string>JetDive uses Messages to send an iMessage when you request a send with an exact address and text.</string>
     <key>NSDesktopFolderUsageDescription</key><string>JetDive reads a movie you specify for export.</string>
     <key>NSDocumentsFolderUsageDescription</key><string>JetDive reads a movie you specify for export.</string>
-    <key>NSMicrophoneUsageDescription</key><string>JetDive listens when you dictate a task. By default, each pause runs a request and the microphone stays on until you stop listening. You can switch to manual submission in Settings.</string>
+    <key>NSMicrophoneUsageDescription</key><string>JetDive listens for commands after you start dictation and stays available until you stop listening.</string>
     <key>NSSpeechRecognitionUsageDescription</key><string>JetDive uses on-device speech recognition to turn your spoken task into text.</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict>

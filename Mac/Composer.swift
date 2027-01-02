@@ -70,8 +70,6 @@ struct Composer: View {
   @EnvironmentObject var s: Session
   var compact = false
   @FocusState private var focus: Bool
-  private var sharing: Bool { s.state?.share ?? s.share }
-  private var screen: Bool { s.state?.screen ?? s.readScreen }
   var body: some View {
     VStack(alignment: .leading, spacing: compact ? 8 : 15) {
       if s.listening {
@@ -82,13 +80,7 @@ struct Composer: View {
                 width: 3, height: 4 + s.level * Double([9, 21, 12, 24, 16, 11, 23, 19, 9][i]))
             }
           }.frame(height: 28).animation(.easeOut(duration: 0.07), value: s.level)
-          Text(
-            !s.micReady
-              ? "Starting mic…"
-              : s.autoRun
-                ? (s.continuous ? "Continuous listening" : "Listening for one request")
-                : "Listening · review before sending"
-          )
+          Text(s.voiceStatus.isEmpty ? "Listening" : s.voiceStatus)
           .font(.system(size: 12, weight: .medium)).foregroundStyle(Color.accentInk)
           Spacer()
           Button("Stop listening") { s.endVoice() }.buttonStyle(.plain).font(.caption)
@@ -100,7 +92,7 @@ struct Composer: View {
         "", text: $s.draft,
         prompt: Text(
           s.listening
-            ? "Listening…" : (s.busy ? "Update your instruction…" : "Ask JetDive to do something…")
+            ? "Listening…" : (s.busy || s.savingVideo ? "Queue a command…" : "Ask JetDive to do something…")
         ).foregroundColor(.dim), axis: .vertical
       )
       .textFieldStyle(.plain).font(.system(size: compact ? 15 : 18))
@@ -114,26 +106,6 @@ struct Composer: View {
       .frame(minHeight: compact ? 26 : 38, alignment: .topLeading)
       HStack(spacing: compact ? 8 : 12) {
         ProviderMenu()
-        Button {
-          s.share.toggle()
-          if !s.share { s.readScreen = false }
-        } label: {
-          HStack(spacing: 5) {
-            Image(systemName: sharing ? "checkmark.shield.fill" : "shield")
-            Text(compact ? "Controls" : "Share controls")
-          }.font(.system(size: 12, weight: .medium)).foregroundStyle(sharing ? Color.stone : .dim)
-        }.buttonStyle(.plain).disabled(s.busy).help(
-          "Include foreground app names and visible control labels with this task, including after app switches. No screenshots."
-        )
-        Button {
-          s.toggleScreenText()
-        } label: {
-          Image(systemName: screen ? "text.viewfinder" : "viewfinder")
-            .foregroundStyle(screen ? Color.live : Color.dim)
-        }.buttonStyle(.plain).help(
-          "Read screen text on this Mac for one task. Enable Share controls to include text in the model request."
-        )
-        .accessibilityLabel("Read screen text").disabled(s.busy)
         Spacer(minLength: 0)
         Mic(size: compact ? 30 : 36)
         if s.busy {
@@ -141,22 +113,12 @@ struct Composer: View {
             icon: "stop.fill", help: "Stop · Esc", color: .red.opacity(0.8), size: compact ? 30 : 36
           ) { s.stop() }
         }
-        if !s.busy || !s.draft.isEmpty {
-          CircleButton(
-            icon: "arrow.up", help: s.busy ? "Update task" : "Run task · Return", color: .accentInk,
-            ink: .white, size: compact ? 30 : 36
-          ) { s.run() }
-          .disabled(s.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        }
-      }
-      if sharing || screen {
-        Text(
-          sharing && s.state?.direct == nil
-            ? "Sharing app names and labels" + (screen ? " plus recognized text" : "") + " with "
-              + s.provider.title + " across app switches."
-            : "Local only. For model tasks, enable Controls to include window text."
-        ).font(.system(size: 11)).foregroundStyle(Color.stone).fixedSize(
-          horizontal: false, vertical: true)
+        CircleButton(
+          icon: "arrow.up",
+          help: s.busy || s.savingVideo ? "Queue command" : "Run command · Return",
+          color: .accentInk, ink: .white, size: compact ? 30 : 36
+        ) { s.run() }
+        .disabled(s.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
       }
     }.padding(compact ? 12 : 19)
       .background(Color.panel, in: RoundedRectangle(cornerRadius: compact ? 15 : 20))
@@ -171,43 +133,15 @@ struct Feedback: View {
   @EnvironmentObject var s: Session
   var compact = false
   var body: some View {
-    if !s.pending.isEmpty {
-      VStack(alignment: .leading, spacing: 8) {
-        HStack {
-          Text("Review").foregroundStyle(Color.stone)
-          Spacer()
-          Button("Stop") { s.stop() }.buttonStyle(ActionStyle(small: true))
-          if !s.protectedReview {
-            Button("Always allow") {
-              s.alwaysAllow = true
-              s.approve()
-            }.buttonStyle(ActionStyle(small: true))
-          }
-          Button(s.protectedReview ? "Confirm" : "Allow once") { s.approve(confirmed: true) }
-            .buttonStyle(ActionStyle(primary: true, small: true))
-        }
-        ScrollView {
-          Text(verbatim: s.pending).textSelection(.enabled).frame(
-            maxWidth: .infinity, alignment: .leading
-          ).fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(height: compact ? 54 : 85)
-      }
-    } else if s.busy {
-      HStack {
-        if !s.paused { ProgressView().controlSize(.small) }
-        Text(s.phase).lineLimit(1)
-        Spacer()
-        Button(s.paused ? "Resume" : "Pause") { if s.paused { s.resume() } else { s.pause() } }
-          .buttonStyle(ActionStyle(small: true))
-        Text("Esc to stop").foregroundStyle(Color.dim)
-      }.frame(height: 24)
-    } else if s.savingVideo {
-      HStack {
+    if s.busy || s.savingVideo {
+      HStack(spacing: 9) {
         ProgressView().controlSize(.small)
-        Button(s.videoStatus) { s.showWindow?(.videos) }.buttonStyle(.plain)
+        Text(s.busy ? s.phase : s.videoStatus).lineLimit(1)
         Spacer()
-        Button("Cancel") { s.cancelVideo() }.buttonStyle(ActionStyle(small: true))
+        if s.queuedCount > 0 {
+          Text("\(s.queuedCount) queued").foregroundStyle(Color.dim).font(.caption)
+        }
+        Button("Stop") { s.run("cancel task") }.buttonStyle(ActionStyle(small: true))
       }.frame(height: 26)
     } else if s.verification && !s.result.isEmpty {
       VStack(alignment: .leading, spacing: 9) {

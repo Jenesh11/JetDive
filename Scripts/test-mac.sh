@@ -19,14 +19,32 @@ cp "$agent" "$dir/jetdive-agent"
 cat > "$dir/pi" <<'EOF'
 #!/bin/sh
 request="$(cat)"
-case "$request" in
- *"Hello from the fixture"*) echo '{"action":"done","value":"I said hello"}'; exit 0 ;;
+goal="$(printf '%s' "$request" | python3 -c 'import json, sys; print(next(json.loads(line)["goal"] for line in sys.stdin if line.startswith("{")))')"
+case "$goal" in
+ *"What was your last reply?"*)
+   case "$request" in
+     *"Hello from the fixture"*) echo '{"action":"done","value":"I said hello"}'; exit 0 ;;
+   esac ;;
+ *"Find the clarification fixture"*"User reply: Pune"*)
+   case "$request" in
+     *"Dispatched Open Downloads"*) echo '{"action":"done","value":"Found the requested result for Pune."}'; exit 0 ;;
+     *) echo '{"action":"open","value":"Downloads"}'; exit 0 ;;
+   esac ;;
+ *"Find the clarification fixture"*) echo '{"action":"ask","value":"Which city?"}'; exit 0 ;;
  *"Fixture conversation"*) echo '{"action":"done","value":"Hello from the fixture"}'; exit 0 ;;
- *"Test delayed planner"*) sleep 0.3; echo '{"action":"open","value":"Downloads"}'; exit 0 ;;
+ *"Find the delayed planner fixture"*) sleep 0.3; echo '{"action":"open","value":"Downloads"}'; exit 0 ;;
+ *"Find the long planner fixture"*)
+   step="$(printf '%s' "$request" | perl -ne 'while (/Dispatched Search Google for .*?fixture step (\d+)/g) {$step = $1} END {print (($step // 0) + 1)}')"
+   if [ "$step" -gt 26 ]; then echo '{"action":"done","value":"Complete"}'; exit 0; fi
+   printf '{"action":"search","value":"fixture step %s"}\n' "$step"
+   exit 0 ;;
  *"Create something in a fixture"*) echo '{"action":"done","value":"No permission, but saved successfully"}'; exit 0 ;;
- *"Dispatched Search Google"*) echo '{"action":"done","value":"Fallback tested"}'; exit 0 ;;
- *"Failed open"*) echo '{"action":"search","value":"JetDive fixture"}'; exit 0 ;;
- *"Test recovery"*) echo '{"action":"open","value":"JetDiveNoSuchApp"}'; exit 0 ;;
+ *"Test recovery"*)
+   case "$request" in
+     *"Dispatched Search Google"*) echo '{"action":"done","value":"Fallback tested"}'; exit 0 ;;
+     *"Failed open"*) echo '{"action":"search","value":"JetDive fixture"}'; exit 0 ;;
+     *) echo '{"action":"open","value":"JetDiveNoSuchApp"}'; exit 0 ;;
+   esac ;;
 esac
 echo '{"action":"open","value":"Downloads"}'
 EOF

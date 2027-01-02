@@ -11,7 +11,6 @@ struct ResolveImport {
   var project = "JetDive " + String(UUID().uuidString.prefix(8))
   var pid: pid_t?
   var stage = 0
-  var requestedAccess = false
   var outputName: String { project + " Highlights" }
   var destination: URL {
     file.deletingLastPathComponent().appendingPathComponent(outputName + ".mov")
@@ -144,7 +143,7 @@ struct ResolveImport {
     try await Task.sleep(nanoseconds: 180_000_000)
     if selected(e) { return }
     guard let p = Control.center(e), Control.onScreen(p) else { return }
-    try await PointerMotion.move(to: p, in: app)
+    try await PointerMotion.move(to: p, in: app, label: Control.name(e))
     try checked()
     var hit: AXUIElement?
     guard let current = window, CFEqual(current, win),
@@ -158,7 +157,7 @@ struct ResolveImport {
           mouseEventSource: nil, mouseType: kind, mouseCursorPosition: p, mouseButton: .left)
       else { return }
       event.setIntegerValueField(.mouseEventClickState, value: 1)
-      PointerMotion.send(event)
+      PointerMotion.send(event, to: pid)
     }
     try await Task.sleep(nanoseconds: 250_000_000)
   }
@@ -214,7 +213,7 @@ struct ResolveImport {
     }
     try checked()
     if move, let p = Control.center(element), Control.onScreen(p) {
-      try await PointerMotion.move(to: p, in: app)
+      try await PointerMotion.move(to: p, in: app, label: Control.name(element))
     }
     try checked()
     guard let current = window, CFEqual(current, win),
@@ -254,7 +253,7 @@ struct ResolveImport {
         throw Issue("Key unavailable.")
       }
       e.flags = flags
-      PointerMotion.send(e)
+      PointerMotion.send(e, to: pid)
     }
   }
   func fill(_ field: AXUIElement?, with value: String) throws {
@@ -268,29 +267,11 @@ struct ResolveImport {
 
 extension Session {
   func importCuts(_ file: URL, render: Bool, resumeExport: Bool = false) async throws {
-    if state?.resolveImport == nil { state?.resolveImport = try ResolveImport(file: file) }
-    guard var run = state?.resolveImport else { throw CancellationError() }
+    var run = try ResolveImport(file: file)
     guard AXIsProcessTrusted() else {
-      if !run.requestedAccess {
-        run.requestedAccess = true
-        state?.resolveImport = run
-        _ = AXIsProcessTrustedWithOptions(
-          [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
-      }
       log("Timeline ready", file.path, "film")
-      pause()
-      phase = "Enable Accessibility · Resume"
-      toast(Access.accessibility + " Then press Resume.", attention: true)
-      return
+      throw Issue(Access.accessibility + "\nTimeline saved at " + file.path)
     }
-    if !alwaysAllow && run.stage == 0 {
-      try await review(
-        resumeExport
-          ? "Resume the open local JetDive Highlights export"
-          : "Create a new local Resolve project and import " + file.lastPathComponent,
-        protected: false)
-    }
-    trackInput?(true)
     phase = "Connecting to Resolve"
     let ws = NSWorkspace.shared
     let app: NSRunningApplication
@@ -310,7 +291,6 @@ extension Session {
       throw Issue("Resolve restarted. Check the project before trying again.")
     }
     run.pid = app.processIdentifier
-    state?.resolveImport = run
     if !app.isActive {
       NSApp.yieldActivation(to: app)
       app.activate(options: [])
@@ -329,8 +309,7 @@ extension Session {
     let ui = ResolveUI(app: app)
     func advance(_ stage: Int) {
       run.stage = stage
-      state?.resolveImport = run
-      log("Resolve step " + String(stage), phase, "film")
+        log("Resolve step " + String(stage), phase, "film")
     }
     if run.stage == 0 && resumeExport {
       phase = "Finding the open Quick Export dialog"
